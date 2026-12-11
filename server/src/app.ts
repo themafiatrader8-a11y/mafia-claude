@@ -1,0 +1,64 @@
+import express, { Router } from 'express';
+import cookieParser from 'cookie-parser';
+import helmet from 'helmet';
+import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
+import path from 'node:path';
+import fs from 'node:fs';
+import { config } from './config.js';
+import { csrfGuard, loadUser, requireUser } from './auth/session.js';
+import { errorHandler, HttpError } from './lib/http.js';
+import { authRouter } from './routes/auth.js';
+import { chatsRouter } from './routes/chats.js';
+import { projectsRouter } from './routes/projects.js';
+import { filesRouter } from './routes/files.js';
+import { memoryRouter } from './routes/memory.js';
+import { providersRouter } from './routes/providers.js';
+import { mcpRouter } from './routes/mcp.js';
+import { settingsRouter } from './routes/settings.js';
+import { pool } from './db/pool.js';
+
+export function createApp() {
+  const app = express();
+  if (config.trustProxy) app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use(helmet({
+    contentSecurityPolicy: { directives: {
+      defaultSrc: ["'self'"], scriptSrc: ["'self'"], styleSrc: ["'self'", "'unsafe-inline'"], imgSrc: ["'self'", 'data:', 'blob:'],
+      mediaSrc: ["'self'", 'blob:'], connectSrc: ["'self'"], fontSrc: ["'self'", 'data:'], objectSrc: ["'none'"], frameAncestors: ["'none'"],
+      upgradeInsecureRequests: config.cookieSecure ? [] : null,
+    } },
+    crossOriginEmbedderPolicy: false,
+  }));
+  app.use(express.json({ limit: '2mb' }));
+  app.use(cookieParser());
+
+  const api = Router();
+  api.use(rateLimit({ windowMs: 60_000, limit: 300, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Too many requests' } }));
+  api.use(csrfGuard);
+  api.use(loadUser);
+  api.get('/health', async (_req, res) => {
+    let db = 'ok';
+    try { await pool.query('SELECT 1'); } catch { db = 'down'; }
+    res.json({ ok: db === 'ok', db, name: 'MAFIA CLAUDE', version: '0.1.0' });
+  });
+  api.use('/auth', authRouter);
+  const sendLimiter = rateLimit({ windowMs: 60_000, limit: 30, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Slow down: too many messages per minute' },
+    keyGenerator: (req) => req.user?.id ?? ipKeyGenerator(req.ip ?? '0.0.0.0') });
+  api.use('/chats', requireUser, (req, res, next) => (req.method === 'POST' && /\/(messages|regenerate|edit|decision)/.test(req.path) ? sendLimiter(req, res, next) : next()), chatsRouter);
+  api.use('/projects', requireUser, projectsRouter);
+  api.use('/files', requireUser, filesRouter);
+  api.use('/memory', requireUser, memoryRouter);
+  api.use('/providers', requireUser, providersRouter);
+  api.use('/mcp', requireUser, mcpRouter);
+  api.use('/settings', requireUser, settingsRouter);
+  api.use((_req, _res, next) => next(new HttpError(404, 'Not found')));
+  app.use('/api', api);
+
+  // Optionally serve the built frontend (single-container deploys).
+  if (config.webDist && fs.existsSync(path.join(config.webDist, 'index.html'))) {
+    app.use(express.static(config.webDist, { index: false, maxAge: '1h' }));
+    app.get(/^\/(?!api\/).*/, (_req, res) => res.sendFile(path.resolve(config.webDist, 'index.html')));
+  }
+  app.use(errorHandler);
+  return app;
+}

@@ -1,0 +1,17 @@
+{
+  "name": "mafia-claude",
+  "private": true,
+  "version": "0.1.0",
+  "description": "MAFIA CLAUDE: standalone conversational AI assistant",
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "npm run build -w web && npm run build -w server",
+    "start": "WEB_DIST=../web/dist npm run start -w server",
+    "test": "npm test -w server",
+    "typecheck": "npm run typecheck -w server && npm run typecheck -w web"
+  }
+}

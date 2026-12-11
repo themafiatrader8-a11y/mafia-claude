@@ -1,0 +1,261 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { api, streamPost, type Msg, type StreamEvent } from '../api';
+import { go } from '../router';
+import { Composer, type Attachment } from './Composer';
+import { Crown, Horizon, Wordmark } from './Brand';
+import { Markdown } from './Markdown';
+import { IconCheck, IconCopy, IconEdit, IconFile, IconRefresh, IconTool, IconX } from './Icons';
+
+/** A send started on the welcome screen, picked up after the new chat's view mounts. */
+let pendingSend: { chatId: string; text: string; atts: Attachment[] } | null = null;
+
+interface LiveTool { callId: string; toolName: string; notes: string[] }
+interface Confirm { callId: string; tool: string; toolName: string; args: any; reason: string }
+
+export function ChatView({ chatId, projectId, onChanged }: { chatId: string | null; projectId?: string; onChanged: () => void }) {
+  const [msgs, setMsgs] = useState<Msg[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [live, setLive] = useState<Record<string, LiveTool>>({});
+  const [confirm, setConfirm] = useState<Confirm | null>(null);
+  const [error, setError] = useState<{ text: string; code?: string } | null>(null);
+  const [route, setRoute] = useState<Record<string, string>>({});
+  const [loaded, setLoaded] = useState(!chatId);
+  const [providerCount, setProviderCount] = useState<number | null>(null);
+  const [projectName, setProjectName] = useState<string | null>(null);
+  const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const endRef = useRef<HTMLDivElement>(null);
+  const stick = useRef(true);
+  const scroller = useRef<HTMLDivElement>(null);
+
+  const load = useCallback(async () => {
+    if (!chatId) return;
+    try {
+      const r = await api.get(`/chats/${chatId}`);
+      setMsgs(r.messages);
+      const last = [...r.messages].reverse().find((m: Msg) => m.role === 'assistant');
+      if (last?.status === 'awaiting_confirmation' && last.meta?.pendingCallId) {
+        const c = (last.content.toolCalls ?? []).find((x: any) => x.id === last.meta.pendingCallId);
+        if (c) setConfirm({ callId: c.id, tool: c.name, toolName: c.name, args: c.args, reason: 'This action needs your approval.' });
+      }
+      if (r.chat.project_id) api.get(`/projects/${r.chat.project_id}`).then((p) => setProjectName(p.project.name)).catch(() => {});
+    } catch (e: any) { setError({ text: e.message }); }
+    setLoaded(true);
+  }, [chatId]);
+
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => { api.get('/providers').then((r) => setProviderCount(r.providers.filter((p: any) => p.status === 'working' && p.enabled).length)).catch(() => {}); }, []);
+  useEffect(() => { if (!chatId && projectId) api.get(`/projects/${projectId}`).then((p) => setProjectName(p.project.name)).catch(() => {}); }, [chatId, projectId]);
+  useEffect(() => { if (stick.current) endRef.current?.scrollIntoView({ block: 'end' }); }, [msgs, live, confirm]);
+
+  const onEvent = useCallback((e: StreamEvent) => {
+    switch (e.type) {
+      case 'message':
+        setMsgs((m) => (m.some((x) => x.id === e.message.id) ? m.map((x) => (x.id === e.message.id ? e.message : x)) : [...m, e.message]));
+        if (e.message.role === 'tool') setLive((l) => { const n = { ...l }; delete n[e.message.content.toolCallId]; return n; });
+        break;
+      case 'text':
+        setMsgs((m) => m.map((x) => (x.id === e.messageId ? { ...x, content: { ...x.content, text: (x.content.text ?? '') + e.delta } } : x)));
+        break;
+      case 'route': setRoute((r) => ({ ...r, [e.messageId]: `${e.provider} · ${e.model}` })); break;
+      case 'fallback': setRoute((r) => ({ ...r, [e.messageId]: `${e.from} failed, switching…` })); break;
+      case 'tool_start': setLive((l) => ({ ...l, [e.callId]: { callId: e.callId, toolName: e.toolName, notes: [] } })); break;
+      case 'tool_progress': setLive((l) => (l[e.callId] ? { ...l, [e.callId]: { ...l[e.callId], notes: [...l[e.callId].notes.slice(-4), e.note] } } : l)); break;
+      case 'confirm': setConfirm({ callId: e.callId, tool: e.tool, toolName: e.toolName, args: e.args, reason: e.reason }); break;
+      case 'error': setError({ text: e.error, code: e.code }); break;
+    }
+  }, []);
+
+  const run = useCallback(async (path: string, body: unknown, id: string) => {
+    setBusy(true); setError(null); setConfirm(null);
+    const ctrl = new AbortController(); abortRef.current = ctrl;
+    try { await streamPost(`/chats/${id}${path}`, body, onEvent, ctrl.signal); }
+    catch (e: any) { if (e.name !== 'AbortError') setError({ text: e.message }); }
+    finally { setBusy(false); setLive({}); abortRef.current = null; await load(); onChanged(); }
+  }, [onEvent, load, onChanged]);
+
+  // Pick up a message typed on the welcome screen.
+  useEffect(() => {
+    if (chatId && pendingSend?.chatId === chatId && loaded) {
+      const p = pendingSend; pendingSend = null;
+      run('/messages', { text: p.text, attachments: p.atts.map((a) => a.id) }, chatId);
+    }
+  }, [chatId, loaded, run]);
+
+  const send = async (text: string, atts: Attachment[]) => {
+    if (!chatId) {
+      try {
+        const r = await api.post('/chats', { projectId: projectId ?? null });
+        pendingSend = { chatId: r.chat.id, text, atts };
+        onChanged();
+        go(`/chat/${r.chat.id}`);
+      } catch (e: any) { setError({ text: e.message }); }
+      return;
+    }
+    const optimistic: Msg = { id: `tmp-${Date.now()}`, seq: '0', role: 'user', status: 'complete', meta: {}, created_at: new Date().toISOString(), content: { text, attachments: atts } };
+    setMsgs((m) => [...m, optimistic]);
+    stick.current = true;
+    run('/messages', { text, attachments: atts.map((a) => a.id) }, chatId);
+  };
+  const stop = async () => { if (chatId) await api.post(`/chats/${chatId}/stop`).catch(() => {}); abortRef.current?.abort(); };
+  const regenerate = () => chatId && run('/regenerate', {}, chatId);
+  const decide = (approve: boolean) => confirm && chatId && run('/decision', { callId: confirm.callId, approve }, chatId);
+  const saveEdit = () => {
+    if (!editing || !chatId || !editing.text.trim()) return;
+    const { id, text } = editing; setEditing(null);
+    setMsgs((m) => { const i = m.findIndex((x) => x.id === id); return m.slice(0, i + 1).map((x) => (x.id === id ? { ...x, content: { ...x.content, text } } : x)); });
+    run(`/messages/${id}/edit`, { text }, chatId);
+  };
+
+  // Tool results belong to the closest preceding assistant message.
+  const toolResults = new Map<string, Msg>();
+  let owner = '';
+  for (const m of msgs) {
+    if (m.role === 'assistant') owner = m.id;
+    else if (m.role === 'tool') toolResults.set(`${owner}:${m.content.toolCallId}`, m);
+  }
+  const visible = msgs.filter((m) => m.role !== 'tool');
+  const lastAssistantId = [...visible].reverse().find((m) => m.role === 'assistant')?.id;
+  const empty = loaded && visible.length === 0;
+
+  return (
+    <div className="chat">
+      {empty ? (
+        <div className="welcome">
+          <Horizon />
+          <div className="welcome-inner">
+            <Crown size={150} glow />
+            <h1><Wordmark /></h1>
+            <div className="tagline-lines"><span />Your Advanced AI Assistant<span /></div>
+            <p className="welcome-msg">Tell me what you need in plain words. I'll plan it, choose the right model and tools, do the work and show you the result here.</p>
+            {projectName && <div className="project-pill">Project: {projectName}</div>}
+            {providerCount === 0 && (
+              <div className="notice">No AI provider is connected yet, so I can't answer. <a href="#/settings/providers">Connect one in Settings</a>.</div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="thread" ref={scroller} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }}>
+          <div className="thread-inner">
+            {projectName && <div className="project-pill">Project: {projectName}</div>}
+            {visible.map((m) => m.role === 'user' ? (
+              <div key={m.id} className="msg user">
+                {editing?.id === m.id ? (
+                  <div className="edit-box glass">
+                    <textarea value={editing.text} onChange={(e) => setEditing({ ...editing, text: e.target.value })} autoFocus rows={3} />
+                    <div className="row-end"><button className="btn ghost" onClick={() => setEditing(null)}>Cancel</button><button className="btn primary" onClick={saveEdit}>Save & resend</button></div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="bubble">
+                      {(m.content.attachments ?? []).length > 0 && <div className="att-row">{m.content.attachments.map((a: any) => <FileChip key={a.id} f={a} />)}</div>}
+                      <div className="user-text">{m.content.text}</div>
+                    </div>
+                    {!busy && !m.id.startsWith('tmp') && <div className="msg-actions right"><button className="icon-btn tiny" title="Edit and resend" onClick={() => setEditing({ id: m.id, text: m.content.text })}><IconEdit width={15} /></button></div>}
+                  </>
+                )}
+              </div>
+            ) : (
+              <AssistantMsg key={m.id} m={m} results={toolResults} live={live} route={route[m.id]} isLast={m.id === lastAssistantId} busy={busy} onRegenerate={regenerate} />
+            ))}
+            {confirm && (
+              <div className="confirm glass">
+                <div className="confirm-title"><IconTool width={18} /> Approve this action?</div>
+                <div className="confirm-reason">{confirm.reason}</div>
+                <div className="confirm-tool">{confirm.toolName}</div>
+                <pre className="confirm-args">{JSON.stringify(confirm.args, null, 2).slice(0, 2000)}</pre>
+                <div className="row-end">
+                  <button className="btn ghost" disabled={busy} onClick={() => decide(false)}><IconX width={16} /> Decline</button>
+                  <button className="btn primary" disabled={busy} onClick={() => decide(true)}><IconCheck width={16} /> Approve</button>
+                </div>
+              </div>
+            )}
+            {error && (
+              <div className="chat-error">
+                {error.text}
+                {error.code === 'no_provider' && <> <a href="#/settings/providers">Open AI Providers</a></>}
+              </div>
+            )}
+            <div ref={endRef} />
+          </div>
+        </div>
+      )}
+      <Composer busy={busy} onSend={send} onStop={stop} projectId={projectId} autoFocus={!chatId} />
+    </div>
+  );
+}
+
+function FileChip({ f }: { f: { id: string; name: string; mime: string } }) {
+  const url = `/api/files/${f.id}/download`;
+  if (f.mime?.startsWith('image/') && !f.mime.includes('svg')) return <a href={url} target="_blank" rel="noopener"><img className="att-img" src={`${url}?inline=1`} alt={f.name} /></a>;
+  if (f.mime?.startsWith('audio/')) return <div className="att-audio"><audio controls src={`${url}?inline=1`} /><a href={url}>{f.name}</a></div>;
+  return <a className="chip file" href={url}><IconFile width={14} /> {f.name}</a>;
+}
+
+function AssistantMsg({ m, results, live, route, isLast, busy, onRegenerate }: {
+  m: Msg; results: Map<string, Msg>; live: Record<string, LiveTool>; route?: string; isLast: boolean; busy: boolean; onRegenerate: () => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  const calls: any[] = m.content.toolCalls ?? [];
+  const streaming = m.status === 'streaming';
+  const via = route ?? (m.meta?.provider ? `${m.meta.provider} · ${m.meta.model}` : '');
+  const text: string = m.content.text ?? '';
+  return (
+    <div className="msg assistant">
+      <div className="avatar"><Crown size={30} /></div>
+      <div className="assistant-body">
+        {text && <Markdown text={text} />}
+        {streaming && !text && !calls.length && <div className="typing"><span /><span /><span /></div>}
+        {streaming && text && <span className="caret" />}
+        {calls.length > 0 && (
+          <div className="steps">
+            {calls.map((c) => <ToolStep key={c.id} call={c} result={results.get(`${m.id}:${c.id}`)} live={live[c.id]} awaiting={m.status === 'awaiting_confirmation' && m.meta?.pendingCallId === c.id} />)}
+          </div>
+        )}
+        {m.status === 'stopped' && <div className="meta-line warn">Stopped.</div>}
+        {m.status === 'error' && <div className="meta-line err">{m.content.error ?? 'Failed.'}</div>}
+        <div className="msg-foot">
+          {via && <span className="via" title="Model chosen automatically">{via}</span>}
+          {!streaming && text && (
+            <button className="icon-btn tiny" title="Copy" onClick={() => { navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1200); }}>
+              {copied ? <IconCheck width={15} /> : <IconCopy width={15} />}
+            </button>
+          )}
+          {isLast && !busy && <button className="icon-btn tiny" title="Regenerate" onClick={onRegenerate}><IconRefresh width={15} /></button>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const FRIENDLY: Record<string, string> = {
+  web_search: 'Web search', browse_page: 'Read web page', call_api: 'API call', run_javascript: 'Run code',
+  list_files: 'List files', read_file: 'Read file', search_files: 'Search files', create_file: 'Create file',
+  remember: 'Save to memory', generate_image: 'Generate image', text_to_speech: 'Text to speech', delegate_task: 'Specialist agent',
+};
+
+function ToolStep({ call, result, live, awaiting }: { call: any; result?: Msg; live?: LiveTool; awaiting: boolean }) {
+  const [open, setOpen] = useState(false);
+  const r = result?.content;
+  const label = call.name === 'delegate_task' ? `${String(call.args?.agent ?? '').replace(/^./, (x: string) => x.toUpperCase())} agent` : (FRIENDLY[call.name] ?? r?.toolName ?? call.name);
+  const state = r ? (r.denied ? 'declined' : r.isError ? 'failed' : 'done') : awaiting ? 'waiting' : live ? 'running' : 'pending';
+  return (
+    <div className={`step ${state}`}>
+      <button className="step-head" onClick={() => setOpen(!open)}>
+        <span className="step-dot" />
+        <span className="step-label">{label}</span>
+        <span className="step-state">{state === 'running' ? (live?.notes.at(-1) ?? 'running…') : state === 'waiting' ? 'waiting for approval' : state}</span>
+      </button>
+      {r?.display?.files?.length > 0 && <div className="att-row">{r.display.files.map((f: any) => <FileChip key={f.id} f={f} />)}</div>}
+      {r?.display?.sources?.length > 0 && (
+        <div className="sources">{r.display.sources.slice(0, 8).map((s: any, i: number) => <a key={i} href={s.url} target="_blank" rel="noopener noreferrer nofollow">{s.title || s.url}</a>)}</div>
+      )}
+      {open && (
+        <div className="step-body">
+          <div className="step-k">Input</div><pre>{JSON.stringify(call.args, null, 2).slice(0, 4000)}</pre>
+          {r && <><div className="step-k">Result</div><pre>{String(r.content).replace(/<\/?untrusted_content[^>]*>/g, '').slice(0, 6000)}</pre></>}
+        </div>
+      )}
+    </div>
+  );
+}

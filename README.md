@@ -1,1 +1,169 @@
-# mafia-claude
+# MAFIA CLAUDE
+
+**Your Advanced AI Assistant.** One chat, one central AI brain, automatic execution.
+
+MAFIA CLAUDE is a standalone conversational assistant. You explain what you want in plain words; the backend
+brain classifies the task, picks an available model, decides which tools to use, runs them (with your approval
+for sensitive actions), checks the results and answers in the same chat. It is a completely separate product with its
+own codebase, database, auth and deployment.
+
+## Status (honest)
+
+| Area | Status | Notes |
+|---|---|---|
+| Auth (register, login, sessions, password change) | Working | scrypt hashes, httpOnly session cookies, CSRF header, rate limits. Tested. |
+| Chat: streaming, history, rename, delete, search, stop, regenerate, edit & resend | Working | Tested end to end. |
+| Provider adapters: Anthropic, OpenAI, Gemini, Groq, OpenAI-compatible, Ollama | Partially working | Wire formats of Anthropic, OpenAI-style and Gemini tested against a local **test-only mock**. No real API key was available, so no real provider has been called yet. Groq and Ollama use the OpenAI-style adapter (Ollama model listing uses `/api/tags`). |
+| Routing: task-based model choice, priorities, fallback, rate-limit cooldown, usage tracking | Working (mock-tested) | Only providers whose connection test passed are used. |
+| Tool registry + tool-calling loop (multi-step) | Working | Built-ins: browse page, call API, run JavaScript (sandbox), list/read/search files, create file, save memory. |
+| Web search | Not connected | Needs a Tavily or Brave key, or a SearXNG URL, in Settings → Web search. Code path not tested against the real services. |
+| Image generation, text-to-speech, speech-to-text | Not connected | Use the user's OpenAI provider. Not tested (no key). Voice input also works through the browser's speech recognition where available (Chrome/Edge/Android). |
+| Video generation | Not connected | No video provider is integrated. The assistant says so. |
+| MCP connectors (remote HTTP: Streamable HTTP, SSE fallback) | Working | Tested with a real MCP server (official SDK): auth, discovery, auto-routing, approval for write tools, disconnect. stdio servers are intentionally not supported (security). |
+| Specialist agents (research, coding, debugging, analysis, documents, planning) | Working (mock-tested) | Run their own tool loop under the brain; only get tools that need no approval. |
+| Projects, files (upload, PDF/DOCX/text parsing, search, download), memory | Working | Per-user isolation tested. |
+| Security: encrypted secrets, SSRF guard, sandbox, audit log, untrusted-content wrapping | Working | Tested. See "Security notes" for limits. |
+| UI (desktop, tablet, phone) | Working | Checked in Chrome at 1440×900, 820×1180 and 390×844. |
+| Docker image | Not tested | Dockerfile + compose provided; the build could not be run in the build environment (registry rate limit). |
+
+The mock provider (`server/test/mock-llm.ts`, `scripts/mock-llm-server.mts`) is scripted and exists **only for automated
+tests and local UI checks**. It is never used by the app unless you add it yourself as an OpenAI-compatible endpoint.
+
+## Quick start (development)
+
+Requirements: Node.js 22+, PostgreSQL 14+.
+
+```bash
+npm install
+createdb mafia_claude                      # or use any PostgreSQL database
+cp .env.example server/.env               # then edit DATABASE_URL (MASTER_KEY optional in dev)
+npm run dev                                # API on :8787, web on http://localhost:5173
+```
+
+Open http://localhost:5173, create an account, then **Settings → AI Providers → Add & test connection**.
+Until a provider passes its test, the assistant tells you nothing is connected instead of replying.
+
+### Tests
+
+```bash
+createdb mafia_claude_test
+npm test            # 34 integration tests: auth, isolation, streaming, routing/fallback, tools, agents, MCP, files, security
+```
+
+`TEST_DATABASE_URL` overrides the test database (default `postgres://mafia:mafia_dev@localhost:5432/mafia_claude_test`).
+
+## Deploy
+
+### Docker Compose (single server)
+
+```bash
+cp .env.example .env
+# set POSTGRES_PASSWORD and MASTER_KEY in .env:
+node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+docker compose up -d --build
+```
+
+App on port 8787. Put it behind HTTPS (Caddy, Nginx, Cloudflare Tunnel…) and set `TRUST_PROXY=1`.
+
+### Any Node host (Render, Railway, Fly.io, a VPS…)
+
+1. Create a PostgreSQL database and set `DATABASE_URL`.
+2. Set `NODE_ENV=production`, `MASTER_KEY`, `STORAGE_DIR` (persistent disk), `TRUST_PROXY=1` behind a proxy.
+3. Build: `npm ci && npm run build`
+4. Start: `npm start` (serves the API and the built web app on `PORT`). Migrations run automatically at startup.
+
+To host the frontend separately (CDN/static host), deploy `web/dist` and proxy `/api` to the server on the same origin
+(cookies are same-site and cross-origin requests are refused by design).
+
+## Deploy on Render (easiest, works from a phone)
+
+`render.yaml` creates the web service and a PostgreSQL database, generates `MASTER_KEY`, and sets `COOKIE_SECURE=1` and `TRUST_PROXY=1`.
+
+1. Put this code in a GitHub repository.
+2. On Render: **New > Blueprint**, connect GitHub, pick the repository, press **Apply**.
+3. Wait for the deploy to go green, then copy the `https://mafia-claude-xxxx.onrender.com` address.
+4. Open that address (or put it in the Android app), register, and add your AI key in Settings > AI Providers.
+
+Free plan limits: the service sleeps when idle (first load takes ~1 minute), uploaded files are not kept across restarts (no disk on free), and free databases expire after a while; check Render's pricing page and upgrade for real use.
+
+## Android app
+
+`android/` is a small native Android app (package `app.mafiaclaude`, min Android 6.0) that opens **your own MAFIA CLAUDE server** in a WebView. It does not contain the AI or the server; the server must be running somewhere the phone can reach.
+
+- First launch asks for the server address and checks `/api/health` before saving it.
+- Supports login cookies, file upload, microphone (voice input), downloads, and opens outside links in the browser.
+- Back button at the start screen offers "Change server".
+- Server over plain `http://` (for example a PC on the same Wi-Fi, `http://192.168.1.20:8787`) works, but then set `COOKIE_SECURE=0` on the server. For anything on the internet use `https://`.
+
+Build: `./scripts/build-apk.sh` (needs JDK + `aapt apksigner zipalign dalvik-exchange android-sdk-platform-23`; on Ubuntu `apt install` those). Set `KEYSTORE` and `KEYSTORE_PASS` to sign with your release key; keep that key safe, because updates must be signed with the same key.
+
+## Environment variables
+
+All server settings live in `.env` (see `.env.example`):
+
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `DATABASE_URL` | yes (prod) | local dev DB | PostgreSQL connection string |
+| `MASTER_KEY` | yes (prod) | dev-only derived key | 32 bytes base64; AES-256-GCM key for provider keys, search keys and connector tokens |
+| `NODE_ENV` | no | – | `production` enables secure cookies and requires `MASTER_KEY` |
+| `PORT` | no | 8787 | HTTP port |
+| `STORAGE_DIR` | no | `./storage` | Uploaded and generated files |
+| `WEB_DIST` | no | – | Path to `web/dist` to serve the UI from the API server |
+| `TRUST_PROXY` | no | 0 | `1` behind a reverse proxy |
+| `COOKIE_SECURE` | no | 1 in prod | `0` only for plain-HTTP on a trusted LAN |
+| `SESSION_DAYS` | no | 30 | Session lifetime |
+| `MAX_UPLOAD_MB` | no | 25 | Per-file upload limit |
+| `ALLOW_REGISTRATION` | no | 1 | `0` closes sign-up |
+| `MAX_OUTPUT_TOKENS` | no | 8192 | Max tokens per model step |
+| `MAX_AGENT_STEPS` | no | 12 | Max plan/act steps per message |
+| `ALLOW_PRIVATE_FETCH` | no | 0 | `1` lets tools/MCP reach private network addresses (dev only) |
+
+AI provider keys, search keys and MCP tokens are **not** env vars: each user adds them in Settings and they are stored
+encrypted per user. Each provider bills its own usage to that key; MAFIA CLAUDE does not bypass any limit or billing.
+
+## Architecture
+
+```
+web/      React + TypeScript (Vite). Sidebar, welcome, chat, projects, settings. No tool pages.
+server/   Node.js + TypeScript (Express 5), PostgreSQL.
+  src/auth/        sessions, CSRF guard
+  src/providers/   adapters (anthropic, openai-style, gemini), catalog, router (classify → pick → fallback), usage & rate limits
+  src/brain/       orchestrator (the central loop), agents, tool execution with timeouts
+  src/tools/       tool registry + built-in tools (each: id, name, description, schema, auth, permission, handler, validation)
+  src/mcp/         MCP client manager (Streamable HTTP + SSE), discovery, permissions
+  src/routes/      REST + SSE endpoints
+  src/db/schema.sql
+```
+
+**Brain loop (per message):** load history, project instructions and relevant approved memory → classify the task
+(general / coding / research / analysis / vision) → resolve tools that are genuinely available (built-ins, MCP tools,
+`delegate_task`) → stream from the best working provider (falls back to the next one if it fails before output) →
+run tool calls (auto tools in parallel; approval-required tools pause the chat and show Approve/Decline) → feed results
+back → repeat until the model answers or `MAX_AGENT_STEPS` is reached.
+
+**Model routing:** providers are tried in priority order. For each, the model is the user's pinned model for that
+task, else the default model, else a preference list (e.g. Claude Opus for coding, Haiku for quick tasks). 429 responses
+put a provider on cooldown (from `retry-after`); 401/403 mark it Failed. Rate-limit headers and token usage are stored.
+
+## Security notes
+
+- Passwords: scrypt (N=32768). Sessions: random 256-bit tokens, stored hashed, httpOnly + SameSite=Lax cookies.
+- CSRF: every non-GET API call needs the `x-mafia-csrf: 1` header; no CORS is granted.
+- Secrets: AES-256-GCM with `MASTER_KEY`; the API only ever returns masked values.
+- Isolation: every query is scoped by the signed-in user; cross-user access is tested.
+- Prompt injection: web pages, files and connector output are wrapped in `<untrusted_content>` and the system prompt
+  forbids following instructions inside them. Memory is saved only with user approval.
+- Approval: saving memory, non-GET API calls and non-read-only MCP tools (in "Smart" mode) require Approve.
+- SSRF: browse/API/MCP calls to private, loopback and link-local addresses are blocked (each redirect is checked).
+- Code sandbox: separate Node process with the permission model (no file writes, no child processes, no workers,
+  reads limited to the script), empty env, 128 MB heap, 15 s timeout. **Limit:** Node 22's permission model does not
+  block outbound network from sandboxed code. For hostile multi-tenant use, run the sandbox in a container/VM, or set
+  the `run_javascript` permission to "Ask me first" or "Off" in Settings → Tools.
+- Generated HTML/SVG files are downloaded as attachments, never rendered on the app origin.
+- Audit log: logins, provider/connector/settings changes, tool runs, approvals, memory and file changes.
+
+## Local models (Ollama)
+
+Install Ollama on the machine that runs the server, `ollama pull <model>`, then add **Ollama** in Settings with base
+URL `http://localhost:11434/v1`. Settings shows the server's CPU/RAM with a rough guide to model sizes. Large models
+need a GPU; not every model can run on every device.
