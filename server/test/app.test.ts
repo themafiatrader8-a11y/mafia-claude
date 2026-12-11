@@ -87,7 +87,7 @@ describe('providers', () => {
     const tb = await alice.post(`/providers/${bad.id}/test`);
     expect(tb.body.ok).toBe(false);
     expect(tb.body.provider.status).toBe('failed');
-    expect(tb.body.error).toContain('API key rejected');
+    expect(tb.body.error).toContain('rejected the API key');
   });
 
   it('tests OpenAI-style and Gemini wire formats', async () => {
@@ -250,6 +250,49 @@ describe('routing', () => {
     expect(r.events.find((e) => e.type === 'route').model).toBe('claude-mock-haiku');
     expect(r.events.find((e) => e.type === 'error')).toBeUndefined();
     expect(textOf(r.events)).toContain('Tool said: exit code: 0');
+    await pool.query("UPDATE providers SET enabled = true WHERE status='working'");
+  });
+
+  it('free Gemini key: Test and chat use Flash; Pro out of quota falls back to Flash', async () => {
+    await pool.query("UPDATE providers SET enabled=false WHERE user_id=(SELECT id FROM users WHERE email='alice@example.com')");
+    const g = (await alice.post('/providers', { kind: 'gemini', label: 'Free Gemini', apiKey: 'free-key', baseUrl: `${llm.base}/gemini-quota`, priority: 1 })).body.provider;
+    const t = (await alice.post(`/providers/${g.id}/test`, {})).body;
+    expect(t.ok, JSON.stringify(t)).toBe(true);
+    expect(t.provider.status_detail).toContain('chat uses gemini-2.5-flash');
+    const id = (await alice.post('/chats', {})).body.chat.id;
+    const r = await alice.stream(`/chats/${id}/messages`, { text: 'Hi' });
+    expect(r.events.filter((e) => e.type === 'route').map((e) => e.model)).toEqual(['gemini-2.5-flash']);
+    expect(textOf(r.events)).toContain('MOCK REPLY to: Hi');
+    // Coding prefers Pro; the free key has no Pro quota, so it must switch to Flash inside the same provider.
+    const r2 = await alice.stream(`/chats/${id}/messages`, { text: 'please debug this bug' });
+    expect(r2.events.filter((e) => e.type === 'route').map((e) => e.model)).toEqual(['gemini-2.5-pro', 'gemini-2.5-flash']);
+    expect(r2.events.some((e) => e.type === 'error')).toBe(false);
+    expect(textOf(r2.events)).toContain('MOCK REPLY');
+    // Pro is remembered as out of quota, so the next coding message goes straight to Flash.
+    const r3 = await alice.stream(`/chats/${id}/messages`, { text: 'debug another bug' });
+    expect(r3.events.filter((e) => e.type === 'route').map((e) => e.model)).toEqual(['gemini-2.5-flash']);
+    const row = (await pool.query('SELECT cooldown_until FROM providers WHERE id=$1', [g.id])).rows[0];
+    expect(row.cooldown_until).toBeNull();
+    await pool.query('DELETE FROM providers WHERE id=$1', [g.id]);
+  });
+
+  it('every model out of quota: short friendly error and provider rests', async () => {
+    const g = (await alice.post('/providers', { kind: 'gemini', label: 'Dead Gemini', apiKey: 'dead-key', baseUrl: `${llm.base}/gemini-dead`, priority: 1 })).body.provider;
+    const t = (await alice.post(`/providers/${g.id}/test`, {})).body;
+    expect(t.ok).toBe(false);
+    expect(t.error).toContain('no quota');
+    expect(t.error).not.toContain('HTTP 429');
+    await pool.query("UPDATE providers SET status='working', models='[{\"id\":\"gemini-2.5-pro\"},{\"id\":\"gemini-2.5-flash\"},{\"id\":\"gemini-2.5-flash-lite\"}]' WHERE id=$1", [g.id]);
+    const id = (await alice.post('/chats', {})).body.chat.id;
+    const r = await alice.stream(`/chats/${id}/messages`, { text: 'Hi' });
+    const err = r.events.find((e) => e.type === 'error');
+    expect(err.error).toContain('Gemini');
+    expect(err.error).toContain('Settings');
+    expect(err.error).not.toContain('HTTP 429');
+    expect(err.error.length).toBeLessThan(260);
+    const row = (await pool.query('SELECT cooldown_until FROM providers WHERE id=$1', [g.id])).rows[0];
+    expect(new Date(row.cooldown_until).getTime()).toBeGreaterThan(Date.now() + 60_000);
+    await pool.query('DELETE FROM providers WHERE id=$1', [g.id]);
     await pool.query("UPDATE providers SET enabled = true WHERE status='working'");
   });
 

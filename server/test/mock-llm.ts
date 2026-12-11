@@ -40,7 +40,23 @@ export async function startMockLLM() {
     let raw = '';
     for await (const c of req) raw += c;
     const body = raw ? JSON.parse(raw) : {};
-    const url = req.url ?? '';
+    let url = req.url ?? '';
+    // Gemini key with free-tier quotas: Pro models answer 429 "limit: 0"; in /gemini-dead every model does.
+    const quota = url.match(/^\/(gemini-quota|gemini-dead)(\/.*)$/);
+    if (quota) {
+      if (quota[2].startsWith('/v1beta/models?')) {
+        const names = ['gemini-pro-latest', 'gemini-2.5-pro', 'gemini-2.0-flash', 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'text-embedding-004'];
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ models: names.map((n) => ({ name: `models/${n}`, supportedGenerationMethods: ['generateContent'] })) }));
+        return;
+      }
+      if (quota[1] === 'gemini-dead' || /-pro/.test(quota[2])) {
+        res.writeHead(429, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'You exceeded your current quota, please check your plan and billing details. * Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 0' } }));
+        return;
+      }
+      url = `/gemini${quota[2]}`;
+    }
     seen.push({ path: url, body });
 
     if (url.startsWith('/bad-key/')) { res.writeHead(401, { 'content-type': 'application/json' }); res.end('{"error":{"message":"invalid api key"}}'); return; }

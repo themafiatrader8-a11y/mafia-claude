@@ -58,11 +58,12 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
         setMsgs((m) => m.map((x) => (x.id === e.messageId ? { ...x, content: { ...x.content, text: (x.content.text ?? '') + e.delta } } : x)));
         break;
       case 'route': setRoute((r) => ({ ...r, [e.messageId]: `${e.provider} · ${e.model}` })); break;
-      case 'fallback': setRoute((r) => ({ ...r, [e.messageId]: `${e.from} failed, switching…` })); break;
+      case 'fallback': setRoute((r) => ({ ...r, [e.messageId]: `${e.from} unavailable, trying another model…` })); break;
       case 'tool_start': setLive((l) => ({ ...l, [e.callId]: { callId: e.callId, toolName: e.toolName, notes: [] } })); break;
       case 'tool_progress': setLive((l) => (l[e.callId] ? { ...l, [e.callId]: { ...l[e.callId], notes: [...l[e.callId].notes.slice(-4), e.note] } } : l)); break;
       case 'confirm': setConfirm({ callId: e.callId, tool: e.tool, toolName: e.toolName, args: e.args, reason: e.reason }); break;
-      case 'error': setError({ text: e.error, code: e.code }); break;
+      // Provider errors are already shown inside the failed reply; only show other errors (length limit, refusal…) here.
+      case 'error': if (e.code !== 'provider_error' && e.code !== 'no_provider') setError({ text: e.error, code: e.code }); break;
     }
   }, []);
 
@@ -71,7 +72,7 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
     const ctrl = new AbortController(); abortRef.current = ctrl;
     try { await streamPost(`/chats/${id}${path}`, body, onEvent, ctrl.signal); }
     catch (e: any) { if (e.name !== 'AbortError') setError({ text: e.message }); }
-    finally { setBusy(false); setLive({}); abortRef.current = null; await load(); onChanged(); }
+    finally { setBusy(false); setLive({}); setRoute({}); abortRef.current = null; await load(); onChanged(); }
   }, [onEvent, load, onChanged]);
 
   // Pick up a message typed on the welcome screen.
@@ -213,7 +214,12 @@ function AssistantMsg({ m, results, live, route, isLast, busy, onRegenerate }: {
           </div>
         )}
         {m.status === 'stopped' && <div className="meta-line warn">Stopped.</div>}
-        {m.status === 'error' && <div className="meta-line err">{m.content.error ?? 'Failed.'}</div>}
+        {m.status === 'error' && (
+          <div className="meta-line err">
+            {m.content.error ?? 'Failed.'}
+            {/Settings|API key|provider/i.test(m.content.error ?? '') && <> <a href="#/settings/providers">Open AI Providers</a></>}
+          </div>
+        )}
         <div className="msg-foot">
           {via && <span className="via" title="Model chosen automatically">{via}</span>}
           {!streaming && text && (

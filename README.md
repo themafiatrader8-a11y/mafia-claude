@@ -116,10 +116,15 @@ All server settings live in `.env` (see `.env.example`):
 | `ALLOW_REGISTRATION` | no | 1 | `0` closes sign-up |
 | `MAX_OUTPUT_TOKENS` | no | 8192 | Max tokens per model step |
 | `MAX_AGENT_STEPS` | no | 12 | Max plan/act steps per message |
+| `SEND_LIMIT_PER_MIN` | no | 30 | Chat messages per user per minute |
 | `ALLOW_PRIVATE_FETCH` | no | 0 | `1` lets tools/MCP reach private network addresses (dev only) |
 
 AI provider keys, search keys and MCP tokens are **not** env vars: each user adds them in Settings and they are stored
 encrypted per user. Each provider bills its own usage to that key; MAFIA CLAUDE does not bypass any limit or billing.
+
+## Free API keys (Gemini, Groq…)
+
+Free keys have small per-model limits (Gemini free keys often have **no** quota for Pro models). MAFIA CLAUDE picks Flash-type models by default, and when a model answers "quota exceeded" (HTTP 429) it tries up to two other models of the same key, remembers which model is out of quota, and only then moves to your next provider. **Test** in Settings checks the model chat will really use.
 
 ## Architecture
 

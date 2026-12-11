@@ -7,7 +7,9 @@ import { HttpError, parse } from '../lib/http.js';
 import { audit } from '../lib/audit.js';
 import { adapterFor, PROVIDERS } from '../providers/catalog.js';
 import { connOf, getProvider, listProviders, type ProviderRow } from '../providers/store.js';
-import { NON_CHAT, pickModel } from '../providers/router.js';
+import { NON_CHAT, clearModelCooldowns, coolAfterQuota, modelsToTry, pickModel } from '../providers/router.js';
+import { ProviderError } from '../providers/types.js';
+import { friendlyProviderError } from '../providers/errors.js';
 import { assertPublicUrl } from '../lib/netguard.js';
 import type { ProviderKind } from '../providers/types.js';
 import { config } from '../config.js';
@@ -110,19 +112,41 @@ providersRouter.post('/:id/test', async (req, res) => {
   try {
     const models = await adapter.listModels(conn, signal);
     if (!models.length) throw new Error('No models available on this account/server');
-    const withModels = { ...p, models };
-    const model = pickModel(withModels as ProviderRow, 'quick') ?? (models.find((m) => !NON_CHAT.test(m.id)) ?? models[0]).id;
+    const withModels = { ...p, models } as ProviderRow;
+    clearModelCooldowns(p.id);
+    // Test the model that chat will really use; if it is out of quota, try the backups chat would fall back to.
+    const tryList = modelsToTry(withModels, 'general');
+    if (!tryList.length) tryList.push((models.find((m) => !NON_CHAT.test(m.id)) ?? models[0]).id);
     let reply = '';
-    for await (const ev of adapter.stream(conn, { model, system: 'Connection test.', messages: [{ role: 'user', parts: [{ type: 'text', text: 'Reply with the single word OK.' }] }], tools: [], maxTokens: 64, signal })) {
-      if (ev.type === 'text') reply += ev.delta;
+    let model = '';
+    const skipped: string[] = [];
+    let lastErr: any;
+    for (const m of tryList) {
+      try {
+        reply = '';
+        for await (const ev of adapter.stream(conn, { model: m, system: 'Connection test.', messages: [{ role: 'user', parts: [{ type: 'text', text: 'Reply with the single word OK.' }] }], tools: [], maxTokens: 64, signal })) {
+          if (ev.type === 'text') reply += ev.delta;
+        }
+        model = m;
+        break;
+      } catch (e: any) {
+        lastErr = e;
+        if (e instanceof ProviderError && (e.status === 429 || e.status === 404 || (e.status ?? 0) >= 500)) {
+          skipped.push(`${m} (${e.status === 429 ? 'no quota' : e.status === 404 ? 'not available' : 'error'})`);
+          if (e.status === 429) coolAfterQuota(withModels, m, e);
+          continue;
+        }
+        throw e;
+      }
     }
-    const detail = `OK · ${models.length} models · test reply from ${model} in ${Date.now() - started} ms`;
+    if (!model) throw lastErr ?? new Error('No model answered');
+    const detail = `OK · ${models.length} models · chat uses ${model} (${Date.now() - started} ms)${skipped.length ? ` · skipped ${skipped.join(', ')}` : ''}`;
     const u = await one<ProviderRow>(`UPDATE providers SET status='working', status_detail=$2, models=$3, last_tested_at=now(), cooldown_until=NULL WHERE id=$1 RETURNING *`,
       [p.id, detail, JSON.stringify(models.slice(0, 300))]);
     await audit(req.user!.id, 'provider.test', { provider: p.id, ok: true }, req.ip);
     res.json({ ok: true, reply: reply.slice(0, 200), provider: view(u!) });
   } catch (e: any) {
-    const msg = String(e?.name === 'TimeoutError' ? 'Timed out after 30 s' : e?.cause?.code ? `${e.message} (${e.cause.code})` : e?.message ?? e).slice(0, 400);
+    const msg = (e?.name === 'TimeoutError' ? 'Timed out after 30 s' : e instanceof ProviderError ? friendlyProviderError(e) : String(e?.cause?.code ? `${e.message} (${e.cause.code})` : e?.message ?? e)).slice(0, 400);
     const u = await one<ProviderRow>(`UPDATE providers SET status='failed', status_detail=$2, last_tested_at=now() WHERE id=$1 RETURNING *`, [p.id, msg]);
     await audit(req.user!.id, 'provider.test', { provider: p.id, ok: false }, req.ip);
     res.json({ ok: false, error: msg, provider: view(u!) });

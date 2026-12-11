@@ -1,3 +1,4 @@
+import { friendlyProviderError } from '../providers/errors.js';
 import { config } from '../config.js';
 import { one, q } from '../db/pool.js';
 import { relevantMemories } from '../lib/memory.js';
@@ -230,7 +231,7 @@ async function loop({ userId, chatId, emit, signal, decision }: RunOpts): Promis
         emit({ type: 'done', status: 'stopped' });
         return;
       }
-      const err = e instanceof NoProviderError ? e.message : `AI provider error: ${e?.message ?? e}`;
+      const err = e instanceof NoProviderError ? e.message : friendlyProviderError(e);
       await updateMessage(msg.id, { text, toolCalls: [], error: err }, 'error', meta);
       emit({ type: 'error', error: err, code: e instanceof NoProviderError ? 'no_provider' : 'provider_error' });
       emit({ type: 'done', status: 'error' });

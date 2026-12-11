@@ -15,16 +15,81 @@ export function classifyTask(text: string, hasImages: boolean): TaskKind {
 /** Models that cannot do chat (embeddings, speech, image, moderation…) are never picked automatically. */
 export const NON_CHAT = /(embed|whisper|tts|transcribe|dall-e|image|imagen|veo|audio|realtime|moderation|guard|davinci|babbage|aqa|playai|computer-use|search-preview|live)/i;
 
-export function pickModel(p: ProviderRow, task: TaskKind): string | null {
-  if (p.task_models?.[task]) return p.task_models[task];
-  if (p.default_model) return p.default_model;
-  const ids = (p.models ?? []).map((m) => m.id).filter((id) => !NON_CHAT.test(id));
-  const prefs = PROVIDERS[p.kind].prefer[task] ?? PROVIDERS[p.kind].prefer.default ?? [];
-  for (const re of prefs) { const hit = ids.find((id) => re.test(id)); if (hit) return hit; }
-  return ids[0] ?? null;
+/** Version number inside a model id (e.g. gemini-2.5-flash -> 2.5), used to prefer the newest match. */
+function versionOf(id: string): number {
+  const m = id.match(/(\d+(?:[.-]\d)?)/);
+  return m ? Number(m[1].replace('-', '.')) || 0 : 0;
 }
 
-export interface RouteChoice { provider: ProviderRow; model: string }
+function bestMatch(ids: string[], re: RegExp, skip: Set<string>): string | undefined {
+  const hits = ids.filter((id) => re.test(id) && !skip.has(id));
+  if (!hits.length) return undefined;
+  return hits.reduce((a, b) => (versionOf(b) > versionOf(a) ? b : a));
+}
+
+function chatIds(p: ProviderRow): string[] {
+  return (p.models ?? []).map((m) => m.id).filter((id) => !NON_CHAT.test(id));
+}
+
+export function pickModel(p: ProviderRow, task: TaskKind, skip: Set<string> = new Set()): string | null {
+  if (p.task_models?.[task] && !skip.has(p.task_models[task])) return p.task_models[task];
+  if (p.default_model && !skip.has(p.default_model)) return p.default_model;
+  const ids = chatIds(p);
+  const prefs = PROVIDERS[p.kind].prefer[task] ?? PROVIDERS[p.kind].prefer.default ?? [];
+  for (const re of prefs) { const hit = bestMatch(ids, re, skip); if (hit) return hit; }
+  return ids.find((id) => !skip.has(id)) ?? null;
+}
+
+/** Per-model cooldowns (in memory): a model that hit its quota is skipped while other models of the same key keep working. */
+const modelCooldown = new Map<string, number>();
+const coolKey = (p: ProviderRow, model: string) => `${p.id}:${model}`;
+function modelCooling(p: ProviderRow, model: string): boolean {
+  const until = modelCooldown.get(coolKey(p, model));
+  if (!until) return false;
+  if (until > Date.now()) return true;
+  modelCooldown.delete(coolKey(p, model));
+  return false;
+}
+export function coolModel(p: ProviderRow, model: string, seconds: number): void {
+  modelCooldown.set(coolKey(p, model), Date.now() + Math.max(5, Math.min(seconds, 6 * 3600)) * 1000);
+}
+/** Model tier inside one provider (pro / flash / flash-lite …); a "limit: 0" quota usually applies to the whole tier. */
+function tierOf(id: string): string {
+  const t = id.toLowerCase();
+  for (const w of ['flash-lite', 'flash', 'pro', 'mini', 'nano', 'haiku', 'sonnet', 'opus']) if (t.includes(w)) return w;
+  return t;
+}
+
+/** Cools the model after a 429; when the key has no quota at all for it, cools every model of the same tier too. */
+export function coolAfterQuota(p: ProviderRow, model: string, e: ProviderError): number {
+  const s = quotaSeconds(e);
+  coolModel(p, model, s);
+  if (/limit:\s*0\b/.test(e.message)) for (const id of chatIds(p)) if (tierOf(id) === tierOf(model)) coolModel(p, id, s);
+  return s;
+}
+
+export function clearModelCooldowns(providerId: string): void {
+  for (const k of modelCooldown.keys()) if (k.startsWith(`${providerId}:`)) modelCooldown.delete(k);
+}
+
+/** The model to use plus up to two backups from the same provider (same key), skipping models on cooldown. */
+export function modelsToTry(p: ProviderRow, task: TaskKind): string[] {
+  const cooling = new Set(chatIds(p).filter((id) => modelCooling(p, id)));
+  for (const id of [p.default_model, p.task_models?.[task]]) if (id && modelCooling(p, id)) cooling.add(id);
+  const first = pickModel(p, task, cooling);
+  if (!first) return [];
+  const out = [first];
+  const ids = chatIds(p);
+  const skip = new Set([...cooling, first]);
+  for (const re of PROVIDERS[p.kind].prefer.backup ?? PROVIDERS[p.kind].prefer.quick ?? []) {
+    if (out.length >= 3) break;
+    const hit = bestMatch(ids, re, skip);
+    if (hit) { out.push(hit); skip.add(hit); }
+  }
+  return out;
+}
+
+export interface RouteChoice { provider: ProviderRow; model: string; models: string[] }
 
 /** Candidates: only providers that are enabled, tested as working and not in a rate-limit cooldown. */
 export async function candidates(userId: string, task: TaskKind): Promise<RouteChoice[]> {
@@ -34,8 +99,8 @@ export async function candidates(userId: string, task: TaskKind): Promise<RouteC
   for (const p of rows) {
     if (!p.enabled || p.status !== 'working') continue;
     if (p.cooldown_until && new Date(p.cooldown_until).getTime() > now) continue;
-    const model = pickModel(p, task);
-    if (model) out.push({ provider: p, model });
+    const models = modelsToTry(p, task);
+    if (models.length) out.push({ provider: p, model: models[0], models });
   }
   return out;
 }
@@ -46,41 +111,58 @@ export class NoProviderError extends Error {
 
 export type RoutedEvent = StreamEvent | { type: 'route'; providerId: string; providerKind: string; providerLabel: string; model: string } | { type: 'fallback'; from: string; reason: string };
 
+/** "limit: 0" means this key has no quota at all for the model (typical for Pro models on free Gemini keys). */
+function quotaSeconds(e: ProviderError): number {
+  if (/limit:\s*0\b/.test(e.message)) return 6 * 3600;
+  const m = e.message.match(/retry(?:Delay)?[^0-9]{0,20}(\d+(?:\.\d+)?)s/i);
+  return e.rateLimit?.retryAfterSec ?? (m ? Math.ceil(Number(m[1])) : 60);
+}
+
 /**
- * Streams from the first working provider; if it fails before producing any output,
- * falls back to the next one. Records usage and rate-limit headers for every attempt.
+ * Streams from the first working provider; if a model fails before producing any output, tries the
+ * provider's backup models (on quota/availability errors), then the next provider.
+ * Records usage and rate-limit headers for every attempt.
  */
 export async function* routeStream(userId: string, task: TaskKind, req: Omit<ChatRequest, 'model'>, attempted?: string[]): AsyncGenerator<RoutedEvent> {
   const list = await candidates(userId, task);
   if (!list.length) throw new NoProviderError();
   let lastErr: unknown;
   for (const choice of list) {
-    const { provider: p, model } = choice;
-    attempted?.push(`${p.label}/${model}`);
-    let produced = false;
-    let input = 0, output = 0;
-    try {
-      yield { type: 'route', providerId: p.id, providerKind: p.kind, providerLabel: p.label, model };
-      for await (const ev of adapterFor(p.kind).stream(connOf(p), { ...req, model })) {
-        if (ev.type === 'ratelimit') { await saveRateLimit(p, ev.info); continue; }
-        if (ev.type === 'usage') { input = ev.input; output = ev.output; continue; }
-        if (ev.type === 'text' || ev.type === 'tool_call') produced = true;
-        yield ev;
+    const p = choice.provider;
+    let all429 = true;
+    let longest = 0;
+    for (const model of choice.models) {
+      if (modelCooling(p, model) && model !== choice.models[0]) continue; // e.g. same tier just ran out of quota
+      attempted?.push(`${p.label}/${model}`);
+      let produced = false;
+      let input = 0, output = 0;
+      try {
+        yield { type: 'route', providerId: p.id, providerKind: p.kind, providerLabel: p.label, model };
+        for await (const ev of adapterFor(p.kind).stream(connOf(p), { ...req, model })) {
+          if (ev.type === 'ratelimit') { await saveRateLimit(p, ev.info); continue; }
+          if (ev.type === 'usage') { input = ev.input; output = ev.output; continue; }
+          if (ev.type === 'text' || ev.type === 'tool_call') produced = true;
+          yield ev;
+        }
+        await recordUsage(userId, p, model, input, output, true);
+        return;
+      } catch (e: any) {
+        if (req.signal?.aborted) { await recordUsage(userId, p, model, input, output, true, 'stopped by user'); throw e; }
+        lastErr = e;
+        const msg = e?.message ?? String(e);
+        await recordUsage(userId, p, model, input, output, false, msg);
+        if (produced) throw e; // cannot transparently retry once the user has seen output
+        yield { type: 'fallback', from: `${p.label}/${model}`, reason: msg.slice(0, 200) };
+        if (!(e instanceof ProviderError)) { all429 = false; break; }
+        if (e.status === 401 || e.status === 403) { await markFailed(p, msg); all429 = false; break; }
+        if (e.status === 429) { longest = Math.max(longest, coolAfterQuota(p, model, e)); continue; }
+        all429 = false;
+        if (e.status === 404 || (e.status ?? 0) >= 500) { if (e.status === 404) coolModel(p, model, 3600); continue; }
+        break; // other errors (bad request etc.) are not fixed by another model
       }
-      await recordUsage(userId, p, model, input, output, true);
-      return;
-    } catch (e: any) {
-      if (req.signal?.aborted) { await recordUsage(userId, p, model, input, output, true, 'stopped by user'); throw e; }
-      lastErr = e;
-      const msg = e?.message ?? String(e);
-      await recordUsage(userId, p, model, input, output, false, msg);
-      if (e instanceof ProviderError) {
-        if (e.status === 429) await setCooldown(p, e.rateLimit?.retryAfterSec ?? 60);
-        if (e.status === 401 || e.status === 403) await markFailed(p, msg);
-      }
-      if (produced) throw e; // cannot transparently retry once the user has seen output
-      yield { type: 'fallback', from: `${p.label}/${model}`, reason: msg.slice(0, 200) };
     }
+    // Every model of this key is out of quota: rest the whole provider so the next message goes elsewhere quickly.
+    if (all429 && longest) await setCooldown(p, Math.min(longest, 3600));
   }
   throw lastErr instanceof Error ? lastErr : new Error('All providers failed');
 }
