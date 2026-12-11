@@ -35,6 +35,7 @@ export class Client {
   get(p: string) { return this.req('GET', p); }
   post(p: string, b?: unknown) { return this.req('POST', p, b ?? {}); }
   patch(p: string, b: unknown) { return this.req('PATCH', p, b); }
+  put(p: string, b: unknown) { return this.req('PUT', p, b); }
   del(p: string) { return this.req('DELETE', p); }
 
   /** POST that returns SSE events as an array. Optional onEvent can abort early. */

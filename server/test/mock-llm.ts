@@ -27,6 +27,9 @@ function decide(system: string, lastUser: string, lastToolResult: string | null,
   const rf = t.match(/readfile ([0-9a-f-]{36})/);
   if (rf) return { tool: { name: 'read_file', args: { file_id: rf[1] } } };
   if (t.includes('make file')) return { tool: { name: 'create_file', args: { filename: 'notes.md', content: '# Notes\nhello' } } };
+  if (t.includes('speak this')) return { tool: { name: 'text_to_speech', args: { text: 'Namaste bhai', voice: 'Puck' } } };
+  if (t.includes('draw a crown')) return { tool: { name: 'generate_image', args: { prompt: 'a golden crown on purple' } } };
+  if (t.includes('make a video')) return { tool: { name: 'generate_video', args: { prompt: 'a golden crown spinning', aspect_ratio: '9:16' } } };
   if (t.includes('slow')) return { text: 'slow-chunk ', chunks: 40, delayMs: 100 };
   const flags = [system.includes('PROJECT-SECRET-WORD') ? 'project-instructions-seen' : '', system.includes('User likes purple') ? 'memory-seen' : ''].filter(Boolean).join(',');
   return { text: `MOCK REPLY to: ${lastUser.slice(0, 100)}${flags ? ` [${flags}]` : ''}` };
@@ -140,6 +143,38 @@ export async function startMockLLM() {
       send('message_stop', {});
       res.end();
       return;
+    }
+
+    // ---------------- Gemini media (TEST-ONLY): TTS, image, transcription, Veo video
+    if (url.startsWith('/gemini/') && url.includes(':generateContent')) {
+      const model = decodeURIComponent(url.split('/models/')[1].split(':')[0]);
+      const ok = (parts: any[]) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ candidates: [{ content: { role: 'model', parts } }] })); };
+      if (/tts/.test(model)) {
+        if (body.generationConfig?.responseModalities?.[0] !== 'AUDIO') { res.writeHead(400); res.end('{"error":{"message":"bad tts request"}}'); return; }
+        ok([{ inlineData: { mimeType: 'audio/L16;codec=pcm;rate=24000', data: Buffer.alloc(4800).toString('base64') } }]); return;
+      }
+      if (/image/.test(model)) {
+        const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+        ok([{ text: 'Here is the image' }, { inlineData: { mimeType: 'image/png', data: png } }]); return;
+      }
+      const audio = body.contents?.[0]?.parts?.find((p: any) => p.inlineData);
+      ok([{ text: audio ? `MOCK TRANSCRIPT (${audio.inlineData.mimeType}, ${Buffer.from(audio.inlineData.data, 'base64').length} bytes)` : 'no audio' }]);
+      return;
+    }
+    if (url.startsWith('/gemini/') && url.includes(':predictLongRunning')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      const prompt = body.instances?.[0]?.prompt ?? '';
+      res.end(JSON.stringify({ name: 'operations/vid-op-1', done: false, metadata: { prompt } }));
+      return;
+    }
+    if (url === '/gemini/v1beta/operations/vid-op-1') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ name: 'operations/vid-op-1', done: true, response: { generateVideoResponse: { generatedSamples: [{ video: { uri: `http://${req.headers.host}/gemini/v1beta/files/vid1:download?alt=media` } }] } } }));
+      return;
+    }
+    if (url.startsWith('/gemini/v1beta/files/vid1:download')) {
+      if (req.headers['x-goog-api-key'] !== 'g-key') { res.writeHead(403); res.end(); return; }
+      res.writeHead(200, { 'content-type': 'video/mp4' }); res.end(Buffer.from('MOCK-MP4-BYTES')); return;
     }
 
     // ---------------- Gemini style

@@ -5,7 +5,8 @@ export interface UserSettings {
   search?: { provider?: 'tavily' | 'brave' | 'searxng' | null; baseUrl?: string };
   /** Per-tool override: auto = run without asking, confirm = ask first, off = never use. */
   permissions?: Record<string, 'auto' | 'confirm' | 'off'>;
-  routing?: { fallback?: boolean; preferLocal?: boolean };
+  /** preferFree (default on): try free/local providers and :free models before paid ones. */
+  routing?: { fallback?: boolean; preferLocal?: boolean; preferFree?: boolean };
   memoryEnabled?: boolean;
 }
 

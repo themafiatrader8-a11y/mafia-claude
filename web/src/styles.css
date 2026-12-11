@@ -191,6 +191,8 @@ a { color: #d5b4ff; }
 .chip.file { text-decoration: none; color: #e9ddff; }
 .att-img { max-width: 280px; max-height: 280px; border-radius: 12px; border: 1px solid var(--line); display: block; }
 .att-audio { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
+.att-video { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; max-width: 520px; }
+.att-video video { width: 100%; border-radius: 12px; border: 1px solid var(--line, #33224d); background: #000; }
 
 /* composer */
 .composer-wrap { padding: 0 24px 20px; position: relative; z-index: 2; }
@@ -262,6 +264,7 @@ label.inline { display: flex; align-items: center; gap: 8px; font-size: 14px; }
 .status.ok { color: var(--ok); border-color: rgba(74, 222, 128, .4); background: rgba(74, 222, 128, .08); }
 .status.bad { color: var(--bad); border-color: rgba(248, 113, 113, .4); background: rgba(248, 113, 113, .08); }
 .status.idle { color: var(--muted); border-color: var(--line); }
+.status.warn { color: #f0c35a; border-color: rgba(240, 195, 90, .4); background: rgba(240, 195, 90, .08); }
 .hint { font-size: 13px; color: #e6dbb5; border: 1px solid rgba(245, 197, 66, .3); background: rgba(245, 197, 66, .06); border-radius: 10px; padding: 8px 12px; }
 .form-err { color: #fecaca; background: rgba(248, 113, 113, .08); border: 1px solid rgba(248, 113, 113, .35); border-radius: 10px; padding: 8px 12px; font-size: 13.5px; }
 .tool-list { margin: 6px 0 0; padding-left: 18px; font-size: 13.5px; display: flex; flex-direction: column; gap: 4px; }
@@ -314,3 +317,5 @@ details summary { cursor: pointer; color: var(--muted); }
 .prov-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px; }
 .prov-cell { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; align-items: center; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: rgba(10, 5, 18, .5); font-size: 14px; }
 .prov-cell .small { grid-column: 1 / -1; }
+.check-row { display: flex; gap: 10px; align-items: flex-start; margin: 6px 0 14px; cursor: pointer; line-height: 1.45; }
+.check-row input { margin-top: 4px; accent-color: #a855f7; width: 18px; height: 18px; flex: none; }

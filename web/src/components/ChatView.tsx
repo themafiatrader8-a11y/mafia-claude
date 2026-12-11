@@ -189,6 +189,7 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
 function FileChip({ f }: { f: { id: string; name: string; mime: string } }) {
   const url = `/api/files/${f.id}/download`;
   if (f.mime?.startsWith('image/') && !f.mime.includes('svg')) return <a href={url} target="_blank" rel="noopener"><img className="att-img" src={`${url}?inline=1`} alt={f.name} /></a>;
+  if (f.mime?.startsWith('video/')) return <div className="att-video"><video controls playsInline preload="metadata" src={`${url}?inline=1`} /><a href={url}>{f.name}</a></div>;
   if (f.mime?.startsWith('audio/')) return <div className="att-audio"><audio controls src={`${url}?inline=1`} /><a href={url}>{f.name}</a></div>;
   return <a className="chip file" href={url}><IconFile width={14} /> {f.name}</a>;
 }

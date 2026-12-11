@@ -14,13 +14,15 @@ own codebase, database, auth and deployment.
 | Auth (register, login, sessions, password change) | Working | scrypt hashes, httpOnly session cookies, CSRF header, rate limits. Tested. |
 | Chat: streaming, history, rename, delete, search, stop, regenerate, edit & resend | Working | Tested end to end. |
 | Provider adapters: Anthropic, OpenAI, Gemini, Groq, OpenAI-compatible, Ollama | Partially working | Wire formats of Anthropic, OpenAI-style and Gemini tested against a local **test-only mock**. No real API key was available, so no real provider has been called yet. Groq and Ollama use the OpenAI-style adapter (Ollama model listing uses `/api/tags`). |
-| Routing: task-based model choice, priorities, fallback, rate-limit cooldown, usage tracking | Working (mock-tested) | Only providers whose connection test passed are used. |
+| Routing: task-based model choice, priorities, free-models-first, same-provider model fallback, rate-limit cooldown, usage tracking | Working (mock-tested) | Only providers whose connection test passed are used. "Free models first" (on by default, switch in Settings → AI Providers) tries Ollama, Gemini, Groq and `:free` OpenRouter-style models before paid ones. A real free Gemini key was used live on Render (it showed the Pro-quota bug fixed in PR 2). |
 | Tool registry + tool-calling loop (multi-step) | Working | Built-ins: browse page, call API, run JavaScript (sandbox), list/read/search files, create file, save memory. |
 | Web search | Not connected | Needs a Tavily or Brave key, or a SearXNG URL, in Settings → Web search. Code path not tested against the real services. |
-| Image generation, text-to-speech, speech-to-text | Not connected | Use the user's OpenAI provider. Not tested (no key). Voice input also works through the browser's speech recognition where available (Chrome/Edge/Android). |
-| Video generation | Not connected | No video provider is integrated. The assistant says so. |
+| Text-to-speech, speech-to-text (mic) | Working (mock-tested) | Gemini (free tier has TTS and transcription) or OpenAI. The mic records, converts to 16 kHz WAV in the browser and transcribes on the server; checked in Chrome with a fake microphone. Not yet called with a real key. |
+| Image generation | Partially working | OpenAI `gpt-image-1`, or Gemini image models (**need billing on the Gemini key**; free keys have no image quota). Mock-tested only. |
+| Video generation | Partially working | Google Veo through the Gemini key (**paid only, no free tier**). Asks for approval before every video. Mock-tested only (start → poll → download). |
+| Music / sound effects | Not connected | Not integrated (Google Lyria is paid-only). |
 | MCP connectors (remote HTTP: Streamable HTTP, SSE fallback) | Working | Tested with a real MCP server (official SDK): auth, discovery, auto-routing, approval for write tools, disconnect. stdio servers are intentionally not supported (security). |
-| Specialist agents (research, coding, debugging, analysis, documents, planning) | Working (mock-tested) | Run their own tool loop under the brain; only get tools that need no approval. |
+| Specialist agents (research, web research, coding, debugging, analysis, documents, planning) | Working (mock-tested) | Run their own tool loop under the brain; only get tools that need no approval. |
 | Projects, files (upload, PDF/DOCX/text parsing, search, download), memory | Working | Per-user isolation tested. |
 | Security: encrypted secrets, SSRF guard, sandbox, audit log, untrusted-content wrapping | Working | Tested. See "Security notes" for limits. |
 | UI (desktop, tablet, phone) | Working | Checked in Chrome at 1440×900, 820×1180 and 390×844. |

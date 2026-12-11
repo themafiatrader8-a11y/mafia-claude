@@ -121,7 +121,7 @@ async function buildSystem(userId: string, chat: { project_id: string | null }, 
     `- Before sensitive actions (payments, publishing, sending messages, account changes, deleting things) make sure the user clearly asked for it.`,
   ];
   lines.push('', `Tools you can use now: ${tools.map((t) => t.id).join(', ') || 'none'}.`);
-  const notConnected = [...unavailable, 'Video generation: no video provider is integrated in this version'];
+  const notConnected = [...unavailable, 'Music/sound-effect generation: not integrated in this version'];
   lines.push(`Not connected right now (explain this plainly if the user needs it, and say what to set up in Settings): ${notConnected.join('; ')}.`);
   if (project) {
     lines.push('', `Current project: "${project.name}".`);

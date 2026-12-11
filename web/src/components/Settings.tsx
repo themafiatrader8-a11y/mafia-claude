@@ -27,7 +27,7 @@ export function SettingsPage({ tab, user }: { tab: string; user: User }) {
 }
 
 export function Status({ s }: { s: string }) {
-  const map: Record<string, [string, string]> = { working: ['Working', 'ok'], failed: ['Failed', 'bad'], not_tested: ['Not tested', 'idle'], disabled: ['Disabled', 'idle'], not_connected: ['Not connected', 'idle'] };
+  const map: Record<string, [string, string]> = { working: ['Working', 'ok'], failed: ['Failed', 'bad'], not_tested: ['Not tested', 'idle'], disabled: ['Disabled', 'idle'], not_connected: ['Not connected', 'idle'], partial: ['Partially working', 'warn'] };
   const [label, cls] = map[s] ?? [s, 'idle'];
   return <span className={`status ${cls}`}>{label}</span>;
 }
@@ -42,7 +42,10 @@ function Providers() {
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [hw, setHw] = useState<any>(null);
+  const [preferFree, setPreferFree] = useState(true);
   const load = () => api.get('/providers').then((r) => setList(r.providers));
+  useEffect(() => { api.get('/settings').then((r) => setPreferFree(r.settings?.routing?.preferFree !== false)).catch(() => {}); }, []);
+  const toggleFree = async (v: boolean) => { setPreferFree(v); try { await api.put('/settings', { routing: { preferFree: v } }); } catch (e: any) { setErr(e.message); setPreferFree(!v); } };
   useEffect(() => { api.get('/providers/catalog').then((r) => setCatalog(r.providers)); load(); }, []);
   const meta = catalog.find((c) => c.kind === kind);
   useEffect(() => { if (kind === 'ollama') api.get('/providers/local/hardware').then(setHw).catch(() => {}); setBaseUrl(meta?.defaultBaseUrl ?? ''); }, [kind, meta?.defaultBaseUrl]);
@@ -66,6 +69,10 @@ function Providers() {
   return (
     <div className="settings-body">
       <p className="muted">MAFIA CLAUDE picks a model automatically for each request (coding, research, analysis, images…) from the providers below, in priority order, and switches to the next one if a provider fails or is rate-limited. Keys are stored encrypted on the server and never shown again. Usage is billed by each provider to your own account.</p>
+      <label className="check-row">
+        <input type="checkbox" checked={preferFree} onChange={(e) => toggleFree(e.target.checked)} />
+        <span><b>Free models first</b> <span className="muted small">— try local (Ollama), free-tier (Gemini, Groq) and “:free” models before paid ones. Free tiers have small limits; paid providers are still used as backup.</span></span>
+      </label>
       <section className="panel glass">
         <h3>Status of every AI provider</h3>
         <div className="prov-grid">
@@ -224,11 +231,11 @@ function Tools() {
         <thead><tr><th>Capability</th><th>Status</th><th>Needs</th><th>Permission</th></tr></thead>
         <tbody>{data.tools.map((t: any) => (
           <tr key={t.id}><td><b>{t.name}</b><div className="muted small">{t.description}</div></td>
-            <td><Status s={t.available ? 'working' : 'not_connected'} />{!t.available && t.reason && <div className="muted small">{t.reason}</div>}</td>
+            <td><Status s={t.available ? (t.note ? 'partial' : 'working') : 'not_connected'} />{!t.available && t.reason && <div className="muted small">{t.reason}</div>}{t.available && t.note && <div className="muted small">{t.note}</div>}</td>
             <td className="small">{t.auth}</td>
             <td><select value={t.permission} onChange={(e) => set(t.id, e.target.value)}><option value="auto">Run automatically</option><option value="confirm">Ask me first</option><option value="off">Off</option></select></td></tr>
         ))}
-          <tr><td><b>Video generation</b></td><td><Status s="not_connected" /><div className="muted small">No video provider is integrated in this version.</div></td><td className="small">—</td><td>—</td></tr>
+          <tr><td><b>Music / sound effects</b></td><td><Status s="not_connected" /><div className="muted small">Not integrated in this version.</div></td><td className="small">—</td><td>—</td></tr>
         </tbody>
       </table></div>
       <h3>Specialist agents</h3>

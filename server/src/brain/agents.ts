@@ -11,8 +11,10 @@ import { executeTool, modelTurn } from './loop.js';
  * which can ask the user.
  */
 export const AGENTS = {
-  research: { task: 'research' as TaskKind, tools: ['web_search', 'browse_page', 'search_files', 'read_file', 'category:research'],
-    brief: 'Research specialist. Search the web and open several relevant sources, compare them, and report findings with source URLs. Mark anything you could not verify as uncertain.' },
+  research: { task: 'research' as TaskKind, tools: ['web_search', 'browse_page', 'search_files', 'read_file', 'list_files', 'category:research'],
+    brief: 'Research specialist. Combine the user\'s own files with web sources: read the relevant files, search and open several sources, compare them, and report findings with file names and source URLs. Mark anything you could not verify as uncertain.' },
+  web_research: { task: 'research' as TaskKind, tools: ['web_search', 'browse_page', 'call_api', 'category:research'],
+    brief: 'Web research specialist for live, current information. Run several different searches, open the most relevant and most recent pages (check their dates), cross-check each important claim in at least two independent sources, and report facts with dates and source URLs. Say clearly when sources disagree or are outdated.' },
   coding: { task: 'coding' as TaskKind, tools: ['run_javascript', 'create_file', 'read_file', 'list_files', 'category:development'],
     brief: 'Coding specialist. Write working code, run it in the sandbox to test it where possible, fix errors you find, and save deliverables with create_file. Report what you built and how you tested it.' },
   debugging: { task: 'coding' as TaskKind, tools: ['run_javascript', 'read_file', 'search_files', 'category:development'],

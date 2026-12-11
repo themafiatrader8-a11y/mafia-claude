@@ -1,4 +1,5 @@
 import { adapterFor, PROVIDERS, type TaskKind } from './catalog.js';
+import { getSettings } from '../lib/settings.js';
 import { connOf, listProviders, markFailed, recordUsage, saveRateLimit, setCooldown, type ProviderRow } from './store.js';
 import { ProviderError, type ChatRequest, type StreamEvent } from './types.js';
 
@@ -73,10 +74,13 @@ export function clearModelCooldowns(providerId: string): void {
 }
 
 /** The model to use plus up to two backups from the same provider (same key), skipping models on cooldown. */
-export function modelsToTry(p: ProviderRow, task: TaskKind): string[] {
+export function modelsToTry(p: ProviderRow, task: TaskKind, preferFree = false): string[] {
   const cooling = new Set(chatIds(p).filter((id) => modelCooling(p, id)));
   for (const id of [p.default_model, p.task_models?.[task]]) if (id && modelCooling(p, id)) cooling.add(id);
-  const first = pickModel(p, task, cooling);
+  // OpenRouter-style endpoints: with free priority, use a ":free" chat model unless the user pinned one.
+  const freeId = preferFree && p.kind === 'openai_compatible' && !p.default_model && !p.task_models?.[task]
+    ? chatIds(p).find((id) => /:free$/.test(id) && !cooling.has(id)) : undefined;
+  const first = freeId ?? pickModel(p, task, cooling);
   if (!first) return [];
   const out = [first];
   const ids = chatIds(p);
@@ -91,18 +95,32 @@ export function modelsToTry(p: ProviderRow, task: TaskKind): string[] {
 
 export interface RouteChoice { provider: ProviderRow; model: string; models: string[] }
 
+/**
+ * Cost rank for free-model priority: 0 = runs locally (Ollama), 1 = provider with a free tier
+ * (Groq, Gemini) or an OpenAI-compatible endpoint whose chosen model is marked ":free" (OpenRouter),
+ * 2 = paid per token. Within a rank the user's own priority order is kept.
+ */
+export function costRank(kind: ProviderRow['kind'], model: string): number {
+  if (kind === 'ollama') return 0;
+  if (kind === 'groq' || kind === 'gemini') return 1;
+  if (kind === 'openai_compatible' && /:free$/.test(model)) return 1;
+  return 2;
+}
+
 /** Candidates: only providers that are enabled, tested as working and not in a rate-limit cooldown. */
 export async function candidates(userId: string, task: TaskKind): Promise<RouteChoice[]> {
-  const rows = await listProviders(userId);
+  const [rows, { data }] = await Promise.all([listProviders(userId), getSettings(userId)]);
+  const preferFree = data.routing?.preferFree !== false;
   const now = Date.now();
   const out: RouteChoice[] = [];
   for (const p of rows) {
     if (!p.enabled || p.status !== 'working') continue;
     if (p.cooldown_until && new Date(p.cooldown_until).getTime() > now) continue;
-    const models = modelsToTry(p, task);
+    const models = modelsToTry(p, task, preferFree);
     if (models.length) out.push({ provider: p, model: models[0], models });
   }
-  return out;
+  // Stable sort keeps the user's priority order inside each cost rank.
+  return preferFree ? out.map((c, i) => ({ c, i })).sort((a, b) => costRank(a.c.provider.kind, a.c.model) - costRank(b.c.provider.kind, b.c.model) || a.i - b.i).map((x) => x.c) : out;
 }
 
 export class NoProviderError extends Error {
