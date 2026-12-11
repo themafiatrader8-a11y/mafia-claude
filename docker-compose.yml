@@ -1,0 +1,23 @@
+# One-command self-hosting: docker compose up -d   (fill .env first)
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: mafia
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: mafia_claude
+    volumes: [db:/var/lib/postgresql/data]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U mafia"], interval: 5s, retries: 10 }
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on: { db: { condition: service_healthy } }
+    environment:
+      DATABASE_URL: postgres://mafia:${POSTGRES_PASSWORD}@db:5432/mafia_claude
+      MASTER_KEY: ${MASTER_KEY:?set MASTER_KEY in .env}
+      TRUST_PROXY: ${TRUST_PROXY:-0}
+      ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-1}
+    ports: ["8787:8787"]
+    volumes: [files:/data]
+volumes: { db: {}, files: {} }
