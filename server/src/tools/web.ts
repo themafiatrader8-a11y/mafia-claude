@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { getSettings } from '../lib/settings.js';
 import { htmlToText, safeFetch } from '../lib/netguard.js';
 import { untrusted, type ToolDef } from './types.js';
+import { geminiGenerate, mediaConns } from './media.js';
 
 const SearchIn = z.object({ query: z.string().min(1).max(400), max_results: z.number().int().min(1).max(10).optional() });
 
@@ -51,10 +52,36 @@ async function wikipedia(query: string, n: number, signal: AbortSignal, lang = '
   return (j.query?.search ?? []).map((x: any) => ({ title: x.title, url: `${site}/wiki/${encodeURIComponent(String(x.title).replace(/ /g, '_'))}`, snippet: decodeHtml(x.snippet ?? '') }));
 }
 
-/** Free search with no key: DuckDuckGo first, Wikipedia if DuckDuckGo fails or finds nothing. */
-async function freeSearch(query: string, n: number, signal: AbortSignal): Promise<Hit[]> {
+/**
+ * Google Search through the user's own Gemini key. Gemini 2.5 Flash-Lite includes grounding with
+ * Google Search on the FREE tier (500 requests/day, shared with its chat limit; ai.google.dev pricing,
+ * checked 2026-12-12). Newer Flash models have no free grounding, so the model is fixed here.
+ */
+const GROUNDING_MODEL = () => process.env.FREE_GROUNDING_MODEL ?? 'gemini-2.5-flash-lite';
+async function geminiGoogleSearch(userId: string, query: string, n: number, signal: AbortSignal): Promise<Hit[]> {
+  const g = (await mediaConns(userId)).gemini;
+  if (!g) throw new Error('no Gemini key for Google Search');
+  const j = await geminiGenerate(g, GROUNDING_MODEL(), {
+    contents: [{ role: 'user', parts: [{ text: `Search the web and summarise the most relevant, current results for: ${query}` }] }],
+    tools: [{ google_search: {} }],
+  }, signal).catch((e: any) => { throw new Error(`Gemini Google Search: ${e.status ? `HTTP ${e.status} ` : ''}${e.message}`.trim()); });
+  const cand = j?.candidates?.[0];
+  const answer = (cand?.content?.parts ?? []).map((p: any) => p.text ?? '').join('').trim();
+  const chunks: any[] = cand?.groundingMetadata?.groundingChunks ?? [];
+  const hits: Hit[] = chunks.filter((c) => c.web?.uri).slice(0, n)
+    .map((c) => ({ title: String(c.web.title ?? c.web.uri), url: String(c.web.uri), snippet: '' }));
+  if (!hits.length && !answer) throw new Error('Gemini Google Search returned nothing');
+  // The summary is the useful part; links are Google redirect URLs that browse_page can open.
+  return [{ title: `Google Search summary for "${query}"`, url: hits[0]?.url ?? 'https://www.google.com/search?q=' + encodeURIComponent(query), snippet: answer.slice(0, 3000) }, ...hits];
+}
+
+/** Free search with no key: DuckDuckGo first, then Google Search via a free Gemini key, then Wikipedia. */
+async function freeSearch(query: string, n: number, signal: AbortSignal, userId?: string): Promise<Hit[]> {
   let why = '';
   try { const h = await duckDuckGo(query, n, signal); if (h.length) return h; why = 'DuckDuckGo found nothing'; } catch (e: any) { why = e.message; }
+  if (userId) {
+    try { const h = await geminiGoogleSearch(userId, query, n, signal); if (h.length) return h; } catch (e: any) { why += `; ${e.message}`; }
+  }
   const w = await wikipedia(query, n, signal).catch((e) => { throw new Error(`${why}; Wikipedia: ${e.message}`); });
   return w.map((h) => ({ ...h, snippet: `${h.snippet} [Wikipedia only: ${why}]`.trim() }));
 }
@@ -65,7 +92,7 @@ export function effectiveSearch(p: string | null | undefined): string { return p
 async function runSearch(userId: string, query: string, n: number, signal: AbortSignal): Promise<Hit[]> {
   const { data, secrets } = await getSettings(userId);
   const prov = effectiveSearch(data.search?.provider);
-  if (prov === 'free') return freeSearch(query, n, signal);
+  if (prov === 'free') return freeSearch(query, n, signal, userId);
   if (prov === 'duckduckgo') return duckDuckGo(query, n, signal);
   if (prov === 'wikipedia') return wikipedia(query, n, signal);
   if (prov === 'tavily') {
@@ -96,7 +123,7 @@ async function runSearch(userId: string, query: string, n: number, signal: Abort
 export async function searchAvailable(userId: string) {
   const { data, secrets } = await getSettings(userId);
   const p = effectiveSearch(data.search?.provider);
-  if (p === 'free') return { ok: true, note: 'Free search (DuckDuckGo, Wikipedia as backup). No key needed. Best effort: DuckDuckGo may sometimes ask busy servers for a bot check.' };
+  if (p === 'free') return { ok: true, note: 'Free search: DuckDuckGo, then Google Search through your free Gemini key (500 a day) if DuckDuckGo blocks the server, then Wikipedia. No extra key needed.' };
   if (p === 'duckduckgo' || p === 'wikipedia') return { ok: true, note: 'Free, no key.' };
   if (p === 'tavily' && secrets.tavily_key) return { ok: true };
   if (p === 'brave' && secrets.brave_key) return { ok: true };

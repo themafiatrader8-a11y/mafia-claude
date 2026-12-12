@@ -13,6 +13,46 @@ export async function pollinationsKey(userId: string): Promise<string | null> {
 }
 
 /**
+ * Pollinations Classic: free, no key, no sign-up (github.com/pollinations/pollinations APIDOCS.md).
+ * Limits: one image at a time per IP, at least 45 s apart, at most 768×768 in area, small logo.
+ * Beyond the limit it answers 402 with Retry-After. Requests are queued here so this server never
+ * sends two at once. Used whenever the user has no Pollinations key (or their key fails).
+ */
+const CLASSIC_URL = () => (process.env.POLLINATIONS_CLASSIC_URL ?? 'https://image.pollinations.ai').replace(/\/+$/, '');
+const CLASSIC_GAP_MS = () => Number(process.env.POLLINATIONS_CLASSIC_GAP_MS ?? 46_000);
+let classicChain: Promise<unknown> = Promise.resolve();
+let classicLast = 0;
+export class FreeImageBusy extends Error { constructor(public retryAfterSec: number) { super(`free image slot busy, next one in about ${retryAfterSec} s`); } }
+
+function classicSize(w: number, h: number): [number, number] {
+  const max = 768 * 768;
+  const k = w * h > max ? Math.sqrt(max / (w * h)) : 1;
+  return [Math.floor(w * k / 8) * 8, Math.floor(h * k / 8) * 8];
+}
+
+/** One keyless image; waits for the free slot (max `maxWaitMs`). */
+export function classicImage(prompt: string, w: number, h: number, signal?: AbortSignal, maxWaitMs = 120_000): Promise<{ data: Buffer; mime: string }> {
+  const run = async () => {
+    const wait = classicLast + CLASSIC_GAP_MS() - Date.now();
+    if (wait > maxWaitMs) throw new FreeImageBusy(Math.ceil(wait / 1000));
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    if (signal?.aborted) throw new Error('cancelled');
+    const [cw, ch] = classicSize(w, h);
+    const seed = Math.floor(Math.random() * 1e9); // same URL = same cached image for anyone, so make it unique
+    try {
+      const r = await fetch(`${CLASSIC_URL()}/prompt/${encodeURIComponent(prompt.slice(0, 1500))}?width=${cw}&height=${ch}&seed=${seed}`, { signal });
+      const type = r.headers.get('content-type') ?? '';
+      if (r.status === 402 || r.status === 429) throw new FreeImageBusy(Number(r.headers.get('retry-after')) || 45);
+      if (!r.ok || !type.startsWith('image/')) throw new Error(`HTTP ${r.status}`);
+      return { data: Buffer.from(await r.arrayBuffer()), mime: type.split(';')[0] };
+    } finally { classicLast = Date.now(); }
+  };
+  const p = classicChain.then(run, run);
+  classicChain = p.catch(() => {});
+  return p;
+}
+
+/**
  * Media tools run on the user's own provider keys:
  * - Gemini: text-to-speech and speech-to-text work on free keys; image and video (Veo) need billing enabled.
  * - OpenAI: image, speech and transcription are billed by OpenAI.
@@ -20,7 +60,7 @@ export async function pollinationsKey(userId: string): Promise<string | null> {
  */
 interface Media { openai: ProviderConn | null; gemini: (ProviderConn & { models: string[] }) | null }
 
-async function mediaConns(userId: string): Promise<Media> {
+export async function mediaConns(userId: string): Promise<Media> {
   const rows = (await listProviders(userId)).filter((r) => r.enabled && r.status === 'working');
   const o = rows.find((r) => r.kind === 'openai');
   const g = rows.find((r) => r.kind === 'gemini');
@@ -39,7 +79,7 @@ function geminiModel(models: string[], patterns: RegExp[], fallback: string): st
   return fallback;
 }
 
-async function geminiGenerate(g: ProviderConn, model: string, body: unknown, signal?: AbortSignal): Promise<any> {
+export async function geminiGenerate(g: ProviderConn, model: string, body: unknown, signal?: AbortSignal): Promise<any> {
   const r = await fetch(`${g.baseUrl}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
     method: 'POST', signal, headers: { 'content-type': 'application/json', 'x-goog-api-key': g.apiKey ?? '' }, body: JSON.stringify(body),
   });
@@ -86,16 +126,15 @@ export function pcmToWav(pcm: Buffer, sampleRate = 24000, channels = 1): Buffer 
 const ImgIn = z.object({ prompt: z.string().min(3).max(4000), size: z.enum(['1024x1024', '1536x1024', '1024x1536']).optional() });
 export const generateImage: ToolDef<typeof ImgIn> = {
   id: 'generate_image', name: 'Generate image', category: 'media',
-  description: 'Create an image from a text description. Tries free Pollinations first (if the user added a free key), then OpenAI gpt-image-1, then Gemini image (paid). Use only when the user asks for an image.',
+  description: 'Create an image from a text description. Free: Pollinations with the user\'s free key, else Pollinations without any key (one image per ~45 s); then OpenAI gpt-image-1 or Gemini image (paid) only if the free route failed. Use only when the user asks for an image.',
   input: ImgIn,
   schema: { type: 'object', properties: { prompt: { type: 'string' }, size: { type: 'string', enum: ['1024x1024', '1536x1024', '1024x1536'] } }, required: ['prompt'] },
-  auth: 'Free Pollinations key, or OpenAI API key, or a Gemini API key with billing enabled.', permission: 'auto', timeoutMs: 180_000,
+  auth: 'None (free, no key). Optional free Pollinations key for no wait and no logo.', permission: 'auto', timeoutMs: 180_000,
   async available({ userId }) {
     const m = await mediaConns(userId);
     if (await pollinationsKey(userId)) return { ok: true, note: 'Free: uses your free Pollinations key first.' };
-    if (m.openai) return { ok: true };
-    if (m.gemini) return { ok: true, note: 'Uses Gemini: works only if billing is enabled on your Gemini key (free keys have no image quota). For free images add a free Pollinations key (Settings → Free tools).' };
-    return { ok: false, reason: 'Add a free Pollinations key (Settings → Free tools), or a working OpenAI provider, or a Gemini provider with billing.' };
+    if (m.openai) return { ok: true, note: 'Free first: Pollinations without a key (one image every ~45 s, small logo), then OpenAI (paid).' };
+    return { ok: true, note: 'Free, no key: Pollinations Classic (one image every ~45 s, up to 768×768, small logo). A free Pollinations key (Settings → Free tools) removes the wait and the logo.' };
   },
   async run(args, ctx) {
     const m = await mediaConns(ctx.userId);
@@ -113,6 +152,13 @@ export const generateImage: ToolDef<typeof ImgIn> = {
         if (r.ok && type.startsWith('image/')) { png = Buffer.from(await r.arrayBuffer()); mime = type.split(';')[0]; }
         else errors.push(`Pollinations: HTTP ${r.status}${r.status === 401 || r.status === 403 ? ' (key rejected)' : r.status === 402 || r.status === 429 ? ' (free daily allowance used up, try later)' : ''}`);
       } catch (e: any) { errors.push(`Pollinations: ${e.message}`); }
+    }
+    // No key (or the key failed): Pollinations Classic, free without any key.
+    if (!png) {
+      const [w, h] = (args.size ?? '1024x1024').split('x').map(Number);
+      ctx.progress?.('Generating with free Pollinations (no key)');
+      try { const r = await classicImage(args.prompt, w, h, ctx.signal); png = r.data; mime = r.mime; }
+      catch (e: any) { errors.push(`Free Pollinations (no key): ${e.message}`); }
     }
     // Paid paths only when the free one did not deliver, and only within the monthly budget.
     let block = !png && m.openai ? await paidCallBlocked(ctx.userId, MEDIA_PRICES.openaiImage, 'OpenAI image') : null;
@@ -143,7 +189,7 @@ export const generateImage: ToolDef<typeof ImgIn> = {
     if (!png) return { content: `Image generation failed. ${errors.join(' | ')}`, isError: true };
     const ext = mime.includes('jpeg') ? 'jpg' : mime.includes('webp') ? 'webp' : 'png';
     const f = await saveFile(ctx.userId, ctx.projectId, `image-${Date.now()}.${ext}`, mime, png, 'generated');
-    return { content: `Image created (file id ${f.id}). It is shown to the user.`, display: { files: [{ id: f.id, name: f.name, mime: f.mime }] } };
+    return { content: `Image created (file id ${f.id}). It is shown to the user.${errors.length ? ` Note: ${errors.join(' | ')}` : ''}`, display: { files: [{ id: f.id, name: f.name, mime: f.mime }] } };
   },
 };
 
@@ -212,9 +258,9 @@ export async function geminiSpeakWav(userId: string, text: string, voice: string
 }
 
 /** Free image for the video maker: Pollinations with the user's free key. */
-export async function pollinationsImage(userId: string, prompt: string, w: number, h: number, signal: AbortSignal): Promise<Buffer | null> {
+export async function pollinationsImage(userId: string, prompt: string, w: number, h: number, signal: AbortSignal, allowKeyless = false): Promise<Buffer | null> {
   const pk = await pollinationsKey(userId);
-  if (!pk) return null;
+  if (!pk) return allowKeyless ? (await classicImage(prompt, w, h, signal, 60_000)).data : null;
   const r = await fetch(`${POLLINATIONS_URL()}/image/${encodeURIComponent(prompt)}?width=${w}&height=${h}&nologo=true&private=true`, { signal, headers: { authorization: `Bearer ${pk}` } });
   if (!r.ok || !(r.headers.get('content-type') ?? '').startsWith('image/')) throw new Error(`Pollinations HTTP ${r.status}`);
   return Buffer.from(await r.arrayBuffer());
@@ -234,7 +280,7 @@ export const generateVideo: ToolDef<typeof VidIn> = {
   auth: 'Gemini API key with billing enabled (Veo has no free tier).', permission: 'confirm', timeoutMs: 9 * 60_000,
   async available({ userId }) {
     const m = await mediaConns(userId);
-    return m.gemini ? { ok: true, note: 'Works only if billing is enabled on your Gemini key (Veo has no free tier). Asks you before every video.' } : { ok: false, reason: 'Needs a Gemini provider with billing enabled (Settings → AI Providers). Veo has no free tier.' };
+    return m.gemini ? { ok: true, limited: true, note: 'Works only if billing is enabled on your Gemini key (Veo has no free tier). Asks you before every video.' } : { ok: false, reason: 'Needs a Gemini provider with billing enabled (Settings → AI Providers). Veo has no free tier.' };
   },
   async run(args, ctx) {
     const m = await mediaConns(ctx.userId);

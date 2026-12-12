@@ -689,13 +689,13 @@ describe('security', () => {
     expect((await bob.put('/settings', { search: { provider: 'off' } })).status).toBe(200);
     expect((await bob.get('/settings/tools')).body.tools.find((t: any) => t.id === 'web_search').available).toBe(false);
     expect((await bob.put('/settings', { search: { provider: null } })).status).toBe(200);
-    // alice has Gemini but no OpenAI: image/video are usable only with billing, so they show as partial, not plain "working".
+    // Images are free with no key (keyless Pollinations); paid Veo video still needs billing.
     const img = tools.find((t: any) => t.id === 'generate_image');
     expect(img.available).toBe(true);
-    expect(img.note).toContain('billing');
+    expect(img.note).toContain('no key');
     expect(tools.find((t: any) => t.id === 'generate_video').note).toContain('billing');
     expect(tools.find((t: any) => t.id === 'text_to_speech').note).toBeUndefined();
-    expect((await bob.get('/settings/tools')).body.tools.find((t: any) => t.id === 'generate_image').available).toBe(false);
+    expect((await bob.get('/settings/tools')).body.tools.find((t: any) => t.id === 'generate_image').available).toBe(true);
     expect(tools.find((t: any) => t.id === 'run_javascript').available).toBe(true);
   });
 });

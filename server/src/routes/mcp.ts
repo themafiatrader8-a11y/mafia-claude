@@ -18,6 +18,11 @@ const Uuid = z.string().uuid();
 function view(s: McpServerRow) {
   const { headers_enc, user_id: _u, oauth_enc: _o, oauth_state_hash: _h, oauth_state_expires: _e, ...rest } = s;
   const oauth = s.auth_type === 'oauth';
+  // "Waiting for your sign-in…" must not stay forever: the sign-in link lives 15 minutes. If the service
+  // never sent the user back in that time, its page refused the app or the user left it.
+  if (oauth && /^Waiting for your sign-in/.test(s.status_detail ?? '') && s.oauth_state_expires && new Date(s.oauth_state_expires).getTime() < Date.now()) {
+    rest.status_detail = `Sign-in did not finish: ${s.name} never sent you back to MAFIA CLAUDE. If its page showed an error, ${s.name} does not allow outside apps yet. Otherwise tap Connect and finish the sign-in within 15 minutes.`;
+  }
   return { ...rest, hasAuth: !!headers_enc || (oauth && hasTokens(s)), toolCount: s.tools.length,
     signedIn: oauth && hasTokens(s), ownClient: oauth && hasStaticClient(s), pendingSignIn: oauth && hasPendingCode(s) };
 }

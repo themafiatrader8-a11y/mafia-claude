@@ -19,6 +19,9 @@ const DDG_HTML = `<html><body>
 </body></html>`;
 
 let ddgMode: 'ok' | 'blocked' = 'ok';
+let classicMode: 'ok' | 'busy' = 'ok';
+let classicCalls: { auth?: string; url: string }[] = [];
+let groundingCalls: any[] = [];
 let pollCalls: { auth?: string; url: string }[] = [];
 let paidImageCalls = 0;
 let mockBase = '';
@@ -50,6 +53,23 @@ beforeAll(async () => {
       res.setHeader('content-type', 'image/jpeg');
       return res.end(PNG);
     }
+    if (u.pathname.startsWith('/prompt/')) {
+      classicCalls.push({ auth: req.headers.authorization, url: req.url! });
+      if (classicMode === 'busy') { res.statusCode = 402; res.setHeader('retry-after', '37'); res.setHeader('content-type', 'application/json'); return res.end('{"error":"wait"}'); }
+      res.setHeader('content-type', 'image/jpeg');
+      return res.end(PNG);
+    }
+    if (u.pathname === '/v1beta/models/gemini-2.5-flash-lite:generateContent') {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        groundingCalls.push({ key: req.headers['x-goog-api-key'], body: JSON.parse(body) });
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Nifty closed at 25,000 today.' }] },
+          groundingMetadata: { groundingChunks: [{ web: { uri: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc', title: 'moneycontrol.com' } }] } }] }));
+      });
+      return;
+    }
     if (u.pathname === '/v1/images/generations') { paidImageCalls++; res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({ data: [{ b64_json: PNG.toString('base64') }] })); }
     res.statusCode = 404; res.end();
   }).listen(0);
@@ -59,6 +79,8 @@ beforeAll(async () => {
   process.env.FREE_DDG_URL = `${base}/ddg`;
   process.env.FREE_WIKI_URL = `${base}/w/api.php`;
   process.env.POLLINATIONS_URL = base;
+  process.env.POLLINATIONS_CLASSIC_URL = base;
+  process.env.POLLINATIONS_CLASSIC_GAP_MS = '50';
   app = await startApp();
   alice = new Client(app.base);
   bob = new Client(app.base);
@@ -95,6 +117,18 @@ describe('free web search (no key)', () => {
       expect(r.content).toContain('Wikipedia only');
     } finally { ddgMode = 'ok'; }
   });
+  it('uses Google Search through a free Gemini key when DuckDuckGo blocks the server', async () => {
+    const ctx = await ctxFor(bob);
+    await pool.query(`INSERT INTO providers(user_id, kind, label, base_url, status) VALUES ($1,'gemini','Gemini',$2,'working')`, [ctx.userId, mockBase]);
+    ddgMode = 'blocked'; groundingCalls = [];
+    try {
+      const r = await webSearch.run({ query: 'nifty today' }, ctx);
+      expect(r.content).toContain('Nifty closed at 25,000 today.');
+      expect(r.content).toContain('moneycontrol.com');
+      expect(r.content).not.toContain('Wikipedia only');
+      expect(groundingCalls[0].body.tools).toEqual([{ google_search: {} }]);
+    } finally { ddgMode = 'ok'; await pool.query(`DELETE FROM providers WHERE user_id=$1`, [ctx.userId]); }
+  });
   it('can pick Wikipedia only, or turn search off', async () => {
     expect((await alice.put('/settings', { search: { provider: 'wikipedia' } })).status).toBe(200);
     expect((await webSearch.run({ query: 'x' }, await ctxFor(alice))).content).toContain('Taj Mahal');
@@ -105,10 +139,24 @@ describe('free web search (no key)', () => {
 });
 
 describe('free images (Pollinations free key)', () => {
-  it('is unavailable without any key and points to the free key', async () => {
-    const a = await generateImage.available({ userId: (await ctxFor(bob)).userId });
-    expect(a.ok).toBe(false);
-    expect(a.reason).toContain('Pollinations');
+  it('works with no key at all through keyless Pollinations, and says when the free slot is busy', async () => {
+    const ctx = await ctxFor(bob);
+    const a = await generateImage.available(ctx);
+    expect(a.ok).toBe(true);
+    expect(a.note).toContain('no key');
+    classicCalls = [];
+    const r = await generateImage.run({ prompt: 'a red fort at sunset', size: '1024x1536' }, ctx);
+    expect(r.isError).toBeFalsy();
+    expect(classicCalls.length).toBe(1);
+    expect(classicCalls[0].auth).toBeUndefined();
+    expect(classicCalls[0].url).toMatch(/width=624&height=936&seed=\d+/); // kept under 768x768 in area
+    expect(r.display!.files![0].mime).toBe('image/jpeg');
+    classicMode = 'busy';
+    try {
+      const b = await generateImage.run({ prompt: 'another one' }, ctx);
+      expect(b.isError).toBe(true);
+      expect(b.content).toContain('about 37 s');
+    } finally { classicMode = 'ok'; }
   });
   it('uses the free key, saves the image, never exposes the key', async () => {
     expect((await alice.put('/settings', { pollinationsKey: 'sk_free_ok' })).status).toBe(200);
@@ -136,8 +184,9 @@ describe('free images (Pollinations free key)', () => {
     paidImageCalls = 0;
     expect((await generateImage.run({ prompt: 'free one' }, ctx)).isError).toBeFalsy();
     expect(paidImageCalls).toBe(0);
-    // Free key rejected: the paid OpenAI image is used and recorded in the ledger.
+    // Free key rejected and the keyless slot busy: the paid OpenAI image is used and recorded in the ledger.
     await alice.put('/settings', { pollinationsKey: 'sk_wrong' });
+    classicMode = 'busy';
     expect((await generateImage.run({ prompt: 'paid one' }, ctx)).isError).toBeFalsy();
     expect(paidImageCalls).toBe(1);
     const led = (await alice.get('/providers/budget/ledger')).body.rows;
@@ -150,12 +199,13 @@ describe('free images (Pollinations free key)', () => {
     expect(r.content).toMatch(/OpenAI image skipped: .*budget/);
     expect(paidImageCalls).toBe(1);
     await alice.put('/settings', { budget: { monthlyInr: 159 } });
+    classicMode = 'ok';
     await pool.query(`DELETE FROM providers WHERE user_id=$1 AND kind='openai'`, [ctx.userId]);
   });
   it('reports a rejected key plainly', async () => {
     expect((await alice.put('/settings', { pollinationsKey: 'sk_wrong' })).status).toBe(200);
     const r = await generateImage.run({ prompt: 'test image' }, await ctxFor(alice));
-    expect(r.isError).toBe(true);
+    expect(r.isError).toBeFalsy(); // keyless fallback still made the picture
     expect(r.content).toContain('key rejected');
     expect((await alice.put('/settings', { pollinationsKey: '' })).status).toBe(200);
     expect((await alice.get('/settings')).body.secrets.pollinations_key).toBeUndefined();
@@ -245,6 +295,7 @@ describe('free video maker ("video banao")', () => {
 
   it('makes a 9:16 MP4 with title card, captions and music, with no keys at all', async () => {
     const ctx = await ctxFor(bob);
+    classicCalls = [];
     expect((await makeVideo.available(ctx)).ok).toBe(true);
     const r = await makeVideo.run({ title: 'Trading ke 3 rules', scenes: [
       { caption: 'Rule 1: stop loss हमेशा लगाओ', narration: 'Pehla rule', image_prompt: 'candlestick chart', seconds: 2 },
@@ -258,8 +309,8 @@ describe('free video maker ("video banao")', () => {
     expect(info).toMatch(/Audio: aac/);
     expect(secs(info)).toBeGreaterThan(6.2); // 2.5 title + 2 + 2
     expect(secs(info)).toBeLessThan(7.2);
-    // Honest notes: no free picture key, no voice key.
-    expect(r.content).toContain('Pollinations');
+    // No key: the scene picture came from keyless Pollinations. Honest note: no voice key.
+    expect(classicCalls.length).toBeGreaterThan(0);
     expect(r.content).toContain('Gemini');
     expect(r.content).toContain('Spec used');
   }, 120_000);
@@ -305,7 +356,7 @@ describe('free tools map', () => {
     expect(by.web_search).toMatchObject({ status: 'free', ready: true });
     expect(by.video_edit).toMatchObject({ status: 'free', ready: true });
     expect(by.make_video).toMatchObject({ status: 'free', ready: true });
-    expect(by.image).toMatchObject({ status: 'free_key', ready: false });
+    expect(by.image).toMatchObject({ status: 'free', ready: true });
     expect(by.ai_video.status).toBe('not_possible');
     expect(by.phone.status).toBe('not_possible');
     expect(by.voice_clone.status).toBe('not_possible');
