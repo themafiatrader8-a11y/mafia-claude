@@ -48,7 +48,11 @@ export function makeOpenAIAdapter(kind: ProviderKind): ProviderAdapter {
       const res = await fetch(`${conn.baseUrl}/models`, { headers: authHeaders(conn), signal });
       if (!res.ok) throw await httpFail(res, name);
       const j: any = await res.json();
-      return (j.data ?? []).map((m: any) => ({ id: m.id }));
+      return (j.data ?? []).map((m: any) => {
+        // OpenRouter publishes USD prices per token; keep them (per 1M) for budget estimates.
+        const pi = Number(m.pricing?.prompt), po = Number(m.pricing?.completion);
+        return Number.isFinite(pi) && Number.isFinite(po) && pi >= 0 && po >= 0 ? { id: m.id, price: { in: pi * 1e6, out: po * 1e6 } } : { id: m.id };
+      });
     },
 
     async *stream(conn, req: ChatRequest): AsyncGenerator<StreamEvent> {

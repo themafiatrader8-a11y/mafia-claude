@@ -71,6 +71,7 @@ function Providers() {
     <div className="settings-body">
       <QuickSetup onDone={load} hasWorking={list.some((p) => p.enabled && p.status === 'working')} />
       <p className="muted">MAFIA CLAUDE picks a model automatically for each request (coding, research, analysis, images…) from the providers below, in priority order, and switches to the next one if a provider fails or is rate-limited. Keys are stored encrypted on the server and never shown again. Usage is billed by each provider to your own account.</p>
+      <BudgetPanel />
       <label className="check-row">
         <input type="checkbox" checked={preferFree} onChange={(e) => toggleFree(e.target.checked)} />
         <span><b>Free models first</b> <span className="muted small">— try local (Ollama), free-tier (Gemini, Groq) and “:free” models before paid ones. Free tiers have small limits; paid providers are still used as backup.</span></span>
@@ -134,6 +135,39 @@ function Providers() {
         </section>
       ))}
     </div>
+  );
+}
+
+/** Budget mode: monthly cap for pay-per-use keys (OpenRouter, OpenAI, Anthropic). Spend is an estimate. */
+function BudgetPanel() {
+  const [b, setB] = useState<any>(null);
+  const [err, setErr] = useState('');
+  const load = () => api.get('/providers/budget').then(setB).catch((e) => setErr(e.message));
+  useEffect(() => { load(); }, []);
+  if (!b) return null;
+  const save = async (patch: any) => { setErr(''); try { await api.put('/settings', { budget: patch }); await load(); } catch (e: any) { setErr(e.message); } };
+  const pct = b.monthlyInr > 0 ? Math.min(100, (b.spentInr / b.monthlyInr) * 100) : 100;
+  const money = (x: number) => '₹' + (x < 10 ? x.toFixed(2) : String(Math.round(x)));
+  return (
+    <section className="panel glass budget">
+      <div className="row-between">
+        <h3>Budget mode</h3>
+        <label className="check-row tight"><input type="checkbox" checked={b.enabled} onChange={(e) => save({ enabled: e.target.checked })} /> On</label>
+      </div>
+      <div className="budget-line"><b>{money(b.spentInr)}</b> <span className="muted">of {money(b.monthlyInr)} used this month (estimate) · resets {b.resetsOn}</span></div>
+      <div className={'budget-bar ' + (b.over ? 'over' : b.warn ? 'warn' : '')}><span style={{ width: pct + '%' }} /></div>
+      <div className="form-grid">
+        <label>Monthly budget (₹)<input type="number" min={0} step={1} defaultValue={b.monthlyInr} onBlur={(e) => +e.target.value !== b.monthlyInr && save({ monthlyInr: +e.target.value })} /></label>
+        <label>1 US$ = ₹<input type="number" min={1} step={0.5} defaultValue={b.usdInr} onBlur={(e) => +e.target.value !== b.usdInr && save({ usdInr: +e.target.value })} /></label>
+      </div>
+      <p className="muted small">
+        Order: free AIs first, then cheap strong models (Gemini Flash, DeepSeek…) through a pay-per-use key such as OpenRouter. Premium models (Claude, GPT-5, Gemini Pro) are used for coding/analysis, and only as a last resort for other chats; they pause from 80% of the budget. At 100% paid AIs stop until next month and only free ones answer.
+        {' '}Spend is estimated from token counts × list prices; your provider's dashboard shows the real bill (set a credit limit there too). Images/video made with a paid key are not counted here.
+        {' '}{money(b.monthlyInr)} covers a lot of everyday chat on cheap models, but only limited heavy Claude use.
+      </p>
+      {!b.hasPaidProvider && <p className="small warn-text">No pay-per-use key added yet, so nothing is spent. For better answers within budget, create an OpenRouter key (openrouter.ai/keys), add credit, and paste it above.</p>}
+      {err && <div className="form-err">{err}</div>}
+    </section>
   );
 }
 
@@ -386,8 +420,8 @@ function Usage() {
       <p className="muted">Recorded by this server for the last 30 days. Token counts come from each provider's own response. Check your provider dashboards for billing.</p>
       {u.length === 0 ? <div className="muted pad">No requests yet.</div> : (
         <div className="table-wrap"><table className="tbl">
-          <thead><tr><th>Provider</th><th>Model</th><th>Requests</th><th>Failures</th><th>Input tokens</th><th>Output tokens</th><th>Last used</th></tr></thead>
-          <tbody>{u.map((r, i) => <tr key={i}><td>{r.provider_kind}</td><td>{r.model}</td><td>{r.requests}</td><td>{r.failures}</td><td>{r.input_tokens}</td><td>{r.output_tokens}</td><td className="small">{new Date(r.last_used).toLocaleString()}</td></tr>)}</tbody>
+          <thead><tr><th>Provider</th><th>Model</th><th>Requests</th><th>Failures</th><th>Input tokens</th><th>Output tokens</th><th>Est. cost</th><th>Last used</th></tr></thead>
+          <tbody>{u.map((r, i) => <tr key={i}><td>{r.provider_kind}</td><td>{r.model}</td><td>{r.requests}</td><td>{r.failures}</td><td>{r.input_tokens}</td><td>{r.output_tokens}</td><td>{r.cost_usd > 0 ? "$" + r.cost_usd.toFixed(4) : "free"}</td><td className="small">{new Date(r.last_used).toLocaleString()}</td></tr>)}</tbody>
         </table></div>
       )}
     </div>

@@ -6,6 +6,7 @@ import { getSettings } from '../lib/settings.js';
 import { getFile, readFileData } from '../lib/storage.js';
 import { audit } from '../lib/audit.js';
 import { AllLimitedError, classifyTask, NoProviderError } from '../providers/router.js';
+import { BudgetError, budgetState, inr } from '../providers/budget.js';
 import type { NormMessage, Part, ToolCall } from '../providers/types.js';
 import { resolveTools, type ResolvedTool } from '../tools/registry.js';
 import { untrusted, type ToolResult } from '../tools/types.js';
@@ -33,6 +34,7 @@ type Emit = (e: BrainEvent) => void;
 
 /** Short reason shown under a reply when another AI had to take over. */
 function whyFailed(reason: string): string {
+  if (/budget/i.test(reason)) return reason;
   if (/\b429\b|quota|rate.?limit|exhausted/i.test(reason)) return 'limit reached';
   if (/\b40[13]\b|api key|unauthori[sz]ed|forbidden/i.test(reason)) return 'key rejected';
   if (/\b404\b|not found/i.test(reason)) return 'model not available';
@@ -182,6 +184,7 @@ async function loop({ userId, chatId, emit, signal, decision }: RunOpts): Promis
 
   let pendingDecision = decision;
   let emptyRetries = 0;
+  let warnedBudget = false;
   for (let step = 0; step < config.maxAgentSteps; step++) {
     const history = await chatMessages(chatId);
     const lastUser = [...history].reverse().find((m) => m.role === 'user');
@@ -214,6 +217,8 @@ async function loop({ userId, chatId, emit, signal, decision }: RunOpts): Promis
     let calls: ToolCall[] = [];
     let route: any;
     const switched: { from: string; why: string }[] = [];
+    let costUsdTurn = 0;
+    let budgetNow: Awaited<ReturnType<typeof budgetState>> | undefined;
     let lastFlush = Date.now();
     try {
       const gen = modelTurn(userId, task, system, norm, tools, signal);
@@ -221,6 +226,7 @@ async function loop({ userId, chatId, emit, signal, decision }: RunOpts): Promis
       while (!r.done) {
         const ev = r.value;
         if (ev.type === 'route') { text = ''; route = ev; emit({ type: 'route', messageId: msg.id, provider: ev.providerLabel, model: ev.model, task }); }
+        else if (ev.type === 'cost') costUsdTurn += ev.usd;
         else if (ev.type === 'fallback') { switched.push({ from: ev.from, why: whyFailed(ev.reason) }); emit({ type: 'fallback', messageId: msg.id, from: ev.from, reason: ev.reason }); }
         else if (ev.type === 'text') {
           text += ev.delta; emit({ type: 'text', messageId: msg.id, delta: ev.delta });
@@ -231,7 +237,9 @@ async function loop({ userId, chatId, emit, signal, decision }: RunOpts): Promis
       // Some providers reuse ids like "call_1" across turns; keep ids unique within the chat.
       const used = new Set(history.flatMap((h) => (h.role === 'assistant' ? (h.content.toolCalls ?? []).map((c: ToolCall) => c.id) : [])));
       calls = r.value.toolCalls.map((c, i) => (used.has(c.id) || !c.id ? { ...c, id: `${c.id || 'call'}_${msg.id.slice(0, 8)}_${i}` } : c));
-      const meta = { task, step, provider: route?.providerLabel, providerKind: route?.providerKind, model: route?.model, stopReason: r.value.stopReason, ...(switched.length ? { switched } : {}) };
+      budgetNow = costUsdTurn > 0 ? await budgetState(userId) : undefined;
+      const meta = { task, step, provider: route?.providerLabel, providerKind: route?.providerKind, model: route?.model, stopReason: r.value.stopReason, ...(switched.length ? { switched } : {}),
+        ...(budgetNow ? { costUsd: costUsdTurn, costInr: costUsdTurn * budgetNow.usdInr } : {}) };
       await updateMessage(msg.id, { text, toolCalls: calls, ...(r.value.providerData ? { providerData: r.value.providerData } : {}) }, 'complete', meta);
       if (r.value.stopReason === 'max_tokens' || r.value.stopReason === 'length' || r.value.stopReason === 'MAX_TOKENS') {
         emit({ type: 'error', error: 'The reply hit the output length limit and may be cut off.', code: 'max_tokens' });
@@ -244,11 +252,20 @@ async function loop({ userId, chatId, emit, signal, decision }: RunOpts): Promis
         emit({ type: 'done', status: 'stopped' });
         return;
       }
-      const err = e instanceof NoProviderError || e instanceof AllLimitedError ? e.message : friendlyProviderError(e);
+      const err = e instanceof NoProviderError || e instanceof AllLimitedError || e instanceof BudgetError ? e.message : friendlyProviderError(e);
       await updateMessage(msg.id, { text, toolCalls: [], error: err }, 'error', meta);
-      emit({ type: 'error', error: err, code: e instanceof NoProviderError ? 'no_provider' : e instanceof AllLimitedError ? 'all_limited' : 'provider_error' });
+      emit({ type: 'error', error: err, code: e instanceof NoProviderError ? 'no_provider' : e instanceof AllLimitedError ? 'all_limited' : e instanceof BudgetError ? 'budget_over' : 'provider_error' });
       emit({ type: 'done', status: 'error' });
       return;
+    }
+    if (budgetNow && !warnedBudget) {
+      const b = budgetNow;
+      if (b.warn) {
+        warnedBudget = true;
+        emit({ type: 'error', code: 'budget_warn', error: b.over
+          ? `Monthly AI budget used up: about ${inr(b.spentInr)} of ${inr(b.monthlyInr)} (estimate). From now on only free AIs answer until ${b.resetsOn}.`
+          : `About ${inr(b.spentInr)} of your ${inr(b.monthlyInr)} monthly AI budget is used (estimate, ${Math.round((b.spentInr / b.monthlyInr) * 100)}%). Premium models are paused; free and cheap ones continue.` });
+      }
     }
     if (!calls.length && !text.trim()) {
       // An empty answer is never shown as a finished reply: retry once, then explain.

@@ -70,7 +70,7 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
       case 'tool_progress': setLive((l) => (l[e.callId] ? { ...l, [e.callId]: { ...l[e.callId], notes: [...l[e.callId].notes.slice(-4), e.note] } } : l)); break;
       case 'confirm': setConfirm({ callId: e.callId, tool: e.tool, toolName: e.toolName, args: e.args, reason: e.reason }); break;
       // Provider errors are already shown inside the failed reply; only show other errors (length limit, refusal…) here.
-      case 'error': if (!['provider_error', 'no_provider', 'empty_reply', 'all_limited'].includes(e.code)) setError({ text: e.error, code: e.code }); break;
+      case 'error': if (!['provider_error', 'no_provider', 'empty_reply', 'all_limited', 'budget_over'].includes(e.code)) setError({ text: e.error, code: e.code }); break;
     }
   }, []);
 
@@ -225,7 +225,7 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
             {error && (
               <div className="chat-error">
                 {error.text}
-                {error.code === 'no_provider' && <> <a href="#/settings/providers">Open AI Providers</a></>}
+                {(error.code === 'no_provider' || error.code === 'budget_warn') && <> <a href="#/settings/providers">Open AI Providers</a></>}
                 {error.retry && !busy && <button className="btn ghost small" onClick={() => { const r = error.retry!; setError(null); r(); }}><IconRefresh width={14} /> Retry</button>}
               </div>
             )}
@@ -339,7 +339,7 @@ function AssistantMsg({ m, results, live, route, isLast, busy, onRegenerate }: {
           </div>
         )}
         <div className="msg-foot">
-          {via && <span className="via" title="Model chosen automatically">{via}</span>}
+          {via && <span className="via" title="Model chosen automatically">{via}{m.meta?.costInr > 0 && <span title="Estimated cost of this reply (Budget mode)"> · ~₹{m.meta.costInr < 0.1 ? m.meta.costInr.toFixed(3) : m.meta.costInr.toFixed(2)}</span>}</span>}
           {!streaming && text && (
             <button className="icon-btn tiny" title="Copy" onClick={() => { navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1200); }}>
               {copied ? <IconCheck width={15} /> : <IconCopy width={15} />}

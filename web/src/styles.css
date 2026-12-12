@@ -376,3 +376,9 @@ details summary { cursor: pointer; color: var(--muted); }
 .modal { background: #140a22; border: 1px solid var(--line-strong); width: min(560px, 100%); max-height: 90vh; overflow-y: auto; border-radius: var(--radius); padding: 18px; display: flex; flex-direction: column; gap: 10px; }
 .modal a { color: var(--gold); }
 .modal .tiny { overflow-wrap: anywhere; }
+.budget .budget-line { margin: 4px 0 8px; }
+.budget-bar { height: 8px; border-radius: 99px; background: rgba(255, 255, 255, .08); overflow: hidden; margin-bottom: 10px; }
+.budget-bar span { display: block; height: 100%; background: linear-gradient(90deg, var(--purple2), var(--gold)); }
+.budget-bar.warn span { background: var(--warn); }
+.budget-bar.over span { background: var(--bad); }
+.check-row.tight { margin: 0; gap: 6px; }

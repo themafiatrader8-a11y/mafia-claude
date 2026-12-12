@@ -315,6 +315,41 @@ describe('routing', () => {
     expect(err.error).toMatch(/All 2 connected AIs reached their free usage limit/);
     expect(err.error).toMatch(/back in about \d+ minute/);
   });
+  it('budget mode (₹159 default): cheap model for chat, premium only for hard tasks, warning at 80%, paid stops at the cap', async () => {
+    const dave = new Client(app.base);
+    expect((await dave.post('/auth/register', { email: 'dave-budget@example.com', password: 'dave-password-1' })).status).toBe(201);
+    const pr = (await dave.post('/providers', { kind: 'openai_compatible', label: 'OpenRouter', baseUrl: `${llm.base}/openai/v1` })).body.provider;
+    await pool.query(`UPDATE providers SET status='working', models=$2 WHERE id=$1`, [pr.id, JSON.stringify([
+      { id: 'google/gemini-2.5-flash', price: { in: 0.3, out: 2.5 } }, { id: 'anthropic/claude-sonnet-4.5', price: { in: 3, out: 15 } }, { id: 'openai/text-embedding-3-small' }])]);
+    const b0 = (await dave.get('/providers/budget')).body;
+    expect(b0).toMatchObject({ enabled: true, monthlyInr: 159, spentUsd: 0, hasPaidProvider: true });
+    const id = (await dave.post('/chats', {})).body.chat.id;
+    const r1 = await dave.stream(`/chats/${id}/messages`, { text: 'hello there' });
+    expect(r1.events.find((e) => e.type === 'route').model).toBe('google/gemini-2.5-flash');
+    const m1 = (await dave.get(`/chats/${id}`)).body.messages[1];
+    expect(m1.meta.costUsd).toBeCloseTo((11 * 0.3 + 7 * 2.5) / 1e6, 10);
+    const r2 = await dave.stream(`/chats/${id}/messages`, { text: 'debug this python code' });
+    expect(r2.events.find((e) => e.type === 'route').model).toBe('anthropic/claude-sonnet-4.5');
+    // At 80-100% of the budget: premium paused, cheap continues, warning shown.
+    const spent = (await dave.get('/providers/budget')).body.spentInr;
+    expect(spent).toBeGreaterThan(0);
+    await dave.put('/settings', { budget: { monthlyInr: spent / 0.9 } });
+    const r3 = await dave.stream(`/chats/${id}/messages`, { text: 'debug more code' });
+    expect(r3.events.filter((e) => e.type === 'route').map((e) => e.model)).toEqual(['google/gemini-2.5-flash']);
+    expect(r3.events.find((e) => e.type === 'error' && e.code === 'budget_warn')).toBeTruthy();
+    // Over the cap: no paid call at all, honest message.
+    await dave.put('/settings', { budget: { monthlyInr: 0.0001 } });
+    const r4 = await dave.stream(`/chats/${id}/messages`, { text: 'hello again' });
+    expect(r4.events.some((e) => e.type === 'route')).toBe(false);
+    const err = r4.events.find((e) => e.type === 'error');
+    expect(err.code).toBe('budget_over');
+    expect(err.error).toMatch(/monthly AI budget of ₹0.00 is used up/);
+    // Budget mode off: paid calls allowed again.
+    await dave.put('/settings', { budget: { enabled: false } });
+    const r5 = await dave.stream(`/chats/${id}/messages`, { text: 'hello off' });
+    expect(textOf(r5.events)).toBe('MOCK REPLY to: hello off');
+    expect((await dave.get('/providers/usage/summary')).body.usage[0].cost_usd).toBeGreaterThan(0);
+  });
   it('quick setup numbers several keys of the same service', async () => {
     const { numbered } = await import('../src/routes/providers.js');
     expect(numbered('Google Gemini', [])).toBe('Google Gemini');
