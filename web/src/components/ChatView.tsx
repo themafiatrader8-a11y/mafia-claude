@@ -357,6 +357,7 @@ const FRIENDLY: Record<string, string> = {
   web_search: 'Web search', browse_page: 'Read web page', call_api: 'API call', run_javascript: 'Run code',
   list_files: 'List files', read_file: 'Read file', search_files: 'Search files', create_file: 'Create file',
   remember: 'Save to memory', generate_image: 'Generate image', text_to_speech: 'Text to speech', delegate_task: 'Specialist agent',
+  make_video: 'Make video', edit_video: 'Edit video', generate_video: 'AI video (paid)',
 };
 
 function ToolStep({ call, result, live, awaiting }: { call: any; result?: Msg; live?: LiveTool; awaiting: boolean }) {

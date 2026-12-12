@@ -7,9 +7,67 @@ const SearchIn = z.object({ query: z.string().min(1).max(400), max_results: z.nu
 
 interface Hit { title: string; url: string; snippet: string }
 
+/** Free, keyless endpoints. Overridable so tests (and self-hosters) can point them elsewhere. */
+const DDG_URL = () => process.env.FREE_DDG_URL ?? 'https://html.duckduckgo.com/html/';
+const WIKI_URL = () => process.env.FREE_WIKI_URL ?? 'https://{lang}.wikipedia.org/w/api.php';
+const UA = 'MAFIA-CLAUDE/0.1 (open-source assistant; https://github.com/themafiatrader8-a11y/mafia-claude)';
+
+const decodeHtml = (s: string) => s.replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+  .replace(/&quot;/g, '"').replace(/&#x27;|&#39;/g, "'").replace(/&nbsp;/g, ' ').replace(/&#(\d+);/g, (_m, n) => String.fromCodePoint(+n)).replace(/\s+/g, ' ').trim();
+
+/** Parses DuckDuckGo's no-JavaScript results page. Exported for tests. */
+export function parseDuckDuckGo(html: string, n: number): Hit[] {
+  const hits: Hit[] = [];
+  const re = /<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>([\s\S]*?)(?=<a[^>]*class="result__a"|$)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html)) && hits.length < n) {
+    let url = m[1].replace(/&amp;/g, '&');
+    const redirect = url.match(/[?&]uddg=([^&]+)/);
+    if (redirect) url = decodeURIComponent(redirect[1]);
+    if (url.startsWith('//')) url = `https:${url}`;
+    if (!/^https?:\/\//.test(url) || /duckduckgo\.com\/y\.js/.test(url)) continue; // skip ads
+    const snip = m[3].match(/class="result__snippet"[^>]*>([\s\S]*?)<\/(a|div|td)>/);
+    hits.push({ title: decodeHtml(m[2]), url, snippet: snip ? decodeHtml(snip[1]) : '' });
+  }
+  return hits;
+}
+
+async function duckDuckGo(query: string, n: number, signal: AbortSignal): Promise<Hit[]> {
+  const r = await fetch(DDG_URL(), { method: 'POST', signal,
+    headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': 'Mozilla/5.0 (compatible; MAFIA-CLAUDE/0.1)', accept: 'text/html' },
+    body: new URLSearchParams({ q: query, kl: 'wt-wt' }).toString() });
+  if (!r.ok) throw new Error(`DuckDuckGo HTTP ${r.status}`);
+  const html = await r.text();
+  if (/anomaly-modal|challenge-form|bots use DuckDuckGo/i.test(html)) throw new Error('DuckDuckGo asked for a bot check (too many searches from this server)');
+  return parseDuckDuckGo(html, n);
+}
+
+async function wikipedia(query: string, n: number, signal: AbortSignal, lang = 'en'): Promise<Hit[]> {
+  const base = WIKI_URL().replace('{lang}', lang);
+  const r = await fetch(`${base}?action=query&list=search&format=json&utf8=1&srlimit=${n}&srsearch=${encodeURIComponent(query)}`, { signal, headers: { 'user-agent': UA } });
+  if (!r.ok) throw new Error(`Wikipedia HTTP ${r.status}`);
+  const j: any = await r.json();
+  const site = base.replace(/\/w\/api\.php$/, '');
+  return (j.query?.search ?? []).map((x: any) => ({ title: x.title, url: `${site}/wiki/${encodeURIComponent(String(x.title).replace(/ /g, '_'))}`, snippet: decodeHtml(x.snippet ?? '') }));
+}
+
+/** Free search with no key: DuckDuckGo first, Wikipedia if DuckDuckGo fails or finds nothing. */
+async function freeSearch(query: string, n: number, signal: AbortSignal): Promise<Hit[]> {
+  let why = '';
+  try { const h = await duckDuckGo(query, n, signal); if (h.length) return h; why = 'DuckDuckGo found nothing'; } catch (e: any) { why = e.message; }
+  const w = await wikipedia(query, n, signal).catch((e) => { throw new Error(`${why}; Wikipedia: ${e.message}`); });
+  return w.map((h) => ({ ...h, snippet: `${h.snippet} [Wikipedia only: ${why}]`.trim() }));
+}
+
+/** Provider in effect: nothing chosen = free search. Only an explicit "off" turns search off. */
+export function effectiveSearch(p: string | null | undefined): string { return p ? p : 'free'; }
+
 async function runSearch(userId: string, query: string, n: number, signal: AbortSignal): Promise<Hit[]> {
   const { data, secrets } = await getSettings(userId);
-  const prov = data.search?.provider;
+  const prov = effectiveSearch(data.search?.provider);
+  if (prov === 'free') return freeSearch(query, n, signal);
+  if (prov === 'duckduckgo') return duckDuckGo(query, n, signal);
+  if (prov === 'wikipedia') return wikipedia(query, n, signal);
   if (prov === 'tavily') {
     const r = await fetch('https://api.tavily.com/search', { method: 'POST', signal,
       headers: { 'content-type': 'application/json', authorization: `Bearer ${secrets.tavily_key}` },
@@ -37,10 +95,13 @@ async function runSearch(userId: string, query: string, n: number, signal: Abort
 
 export async function searchAvailable(userId: string) {
   const { data, secrets } = await getSettings(userId);
-  const p = data.search?.provider;
+  const p = effectiveSearch(data.search?.provider);
+  if (p === 'free') return { ok: true, note: 'Free search (DuckDuckGo, Wikipedia as backup). No key needed. Best effort: DuckDuckGo may sometimes ask busy servers for a bot check.' };
+  if (p === 'duckduckgo' || p === 'wikipedia') return { ok: true, note: 'Free, no key.' };
   if (p === 'tavily' && secrets.tavily_key) return { ok: true };
   if (p === 'brave' && secrets.brave_key) return { ok: true };
   if (p === 'searxng' && data.search?.baseUrl) return { ok: true };
+  if (p === 'off') return { ok: false, reason: 'Web search is turned off (Settings → Web search).' };
   return { ok: false, reason: 'No web search provider connected (Settings → Web search).' };
 }
 
@@ -51,7 +112,7 @@ export const webSearch: ToolDef<typeof SearchIn> = {
   category: 'research',
   input: SearchIn,
   schema: { type: 'object', properties: { query: { type: 'string', description: 'Search query' }, max_results: { type: 'integer', minimum: 1, maximum: 10 } }, required: ['query'] },
-  auth: 'Search provider API key (Tavily or Brave) or a SearXNG URL, set in Settings.',
+  auth: 'None by default (free DuckDuckGo + Wikipedia). Optional: Tavily/Brave key or your own SearXNG URL in Settings.',
   permission: 'auto',
   available: ({ userId }) => searchAvailable(userId),
   async run(args, ctx) {

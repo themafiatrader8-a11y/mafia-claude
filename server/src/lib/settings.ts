@@ -2,7 +2,8 @@ import { one, q } from '../db/pool.js';
 import { decryptSecret, encryptSecret } from './crypto.js';
 
 export interface UserSettings {
-  search?: { provider?: 'tavily' | 'brave' | 'searxng' | null; baseUrl?: string };
+  /** provider unset = free search (DuckDuckGo + Wikipedia); 'off' = no web search. */
+  search?: { provider?: 'free' | 'duckduckgo' | 'wikipedia' | 'tavily' | 'brave' | 'searxng' | 'off' | null; baseUrl?: string };
   /** Per-tool override: auto = run without asking, confirm = ask first, off = never use. */
   permissions?: Record<string, 'auto' | 'confirm' | 'off'>;
   /** preferFree (default on): try free/local providers and :free models before paid ones. */
