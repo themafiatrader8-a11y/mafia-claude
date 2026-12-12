@@ -100,7 +100,9 @@ function AddDialog({ entry, onClose, onDone }: { entry: Entry; onClose: () => vo
       onDone(r.totals, r.server.id);
       setResult(r.server.status === 'working'
         ? { ok: true, text: `Connected. ${r.server.toolCount} new tools are ready.` }
-        : { ok: false, text: `Added, but the test failed: ${r.server.status_detail ?? 'unknown error'}. Check the key, or this server may need a sign-in this app does not support yet.` });
+        : r.server.status === 'needs_login'
+          ? { ok: true, text: 'Added. This server needs your sign-in: tap Connect on it under "Your connectors".' }
+          : { ok: false, text: `Added, but the test failed: ${r.server.status_detail ?? 'unknown error'}. Check the key.` });
     } catch (e: any) { setResult({ ok: false, text: e.message }); }
     finally { setBusy(false); }
   };

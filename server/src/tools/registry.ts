@@ -89,7 +89,7 @@ export async function resolveTools(userId: string, opts: { exclude?: string[]; o
     const servers = await listServers(userId);
     for (const s of servers) {
       if (!s.enabled) continue;
-      if (s.status !== 'working') { unavailable.push(`Connector "${s.name}": ${s.status === 'failed' ? 'connection failed' : 'not tested yet'}`); continue; }
+      if (s.status !== 'working') { unavailable.push(`Connector "${s.name}": ${s.status === 'failed' ? 'connection failed' : s.status === 'needs_login' ? 'needs sign-in (Settings → Connectors → Connect)' : 'not tested yet'}`); continue; }
       if (opts.only && !opts.only.includes(`category:${s.category}`) && !opts.only.includes('mcp')) continue;
       for (const t of s.tools) tools.push(mcpResolved(s, t));
     }
