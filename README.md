@@ -124,6 +124,16 @@ All server settings live in `.env` (see `.env.example`):
 AI provider keys, search keys and MCP tokens are **not** env vars: each user adds them in Settings and they are stored
 encrypted per user. Each provider bills its own usage to that key; MAFIA CLAUDE does not bypass any limit or billing.
 
+## Connect an AI in one step
+
+Settings → AI Providers → **Start in 1 minute**:
+
+- **Paste any API key.** The app detects the service from the key (`AIza…` Gemini, `gsk_…` Groq, `sk-or-…` OpenRouter, `sk-ant-…` Anthropic, `sk-…` OpenAI), picks a model the key can use and tests it. Buttons link to the free Gemini, Groq and OpenRouter key pages.
+- **Continue with ChatGPT.** Uses OpenAI's official *Sign in with ChatGPT* preview for open-source apps (needs ChatGPT Plus or Pro for plan usage). The redirect has to go to `127.0.0.1`, so after signing in the browser shows "can't reach this page": copy that address and paste it into the app. Plain chat only (the preview does not take this app's tools); tools use your other providers. Docs: https://developers.openai.com/siwc
+- **Claude account login is not possible.** Anthropic does not allow third-party apps to use Claude.ai subscriptions (Feb 2026). Use an Anthropic API key.
+
+A saved key never needs a manual Test: chat tests untested providers automatically, and re-checks failed ones after 5 minutes.
+
 ## Free API keys (Gemini, Groq…)
 
 Free keys have small per-model limits (Gemini free keys often have **no** quota for Pro models). MAFIA CLAUDE picks Flash-type models by default, and when a model answers "quota exceeded" (HTTP 429) it tries up to two other models of the same key, remembers which model is out of quota, and only then moves to your next provider. **Test** in Settings checks the model chat will really use.

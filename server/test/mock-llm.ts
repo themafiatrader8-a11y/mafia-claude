@@ -39,10 +39,13 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export async function startMockLLM() {
   const seen: Seen[] = [];
+  let chatgptRefreshes = 0;
+  let chatgptNonce = '';
   const server = http.createServer(async (req, res) => {
     let raw = '';
     for await (const c of req) raw += c;
-    const body = raw ? JSON.parse(raw) : {};
+    let body: any = {};
+    if (raw) { try { body = JSON.parse(raw); } catch { body = Object.fromEntries(new URLSearchParams(raw)); } }
     let url = req.url ?? '';
     // Gemini key with free-tier quotas: Pro models answer 429 "limit: 0"; in /gemini-dead every model does.
     const quota = url.match(/^\/(gemini-quota|gemini-dead)(\/.*)$/);
@@ -197,9 +200,40 @@ export async function startMockLLM() {
       res.end();
       return;
     }
+    // ---------------- Sign in with ChatGPT (TEST-ONLY mock of auth.openai.com + api.openai.com/v1 token sharing)
+    if (url === '/chatgpt-auth/api/accounts/oauth/token') {
+      const json = (code: number, o: any) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
+      const idToken = (aud: string) => `x.${Buffer.from(JSON.stringify({ aud, email: 'plus@example.com', nonce: chatgptNonce, exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url')}.sig`;
+      if (body.grant_type === 'authorization_code') {
+        if (body.code !== 'good-code' || !body.code_verifier || body.redirect_uri !== 'http://127.0.0.1:1455/auth/callback' || body.client_id !== 'oaiapp_mock') return json(400, { error: 'invalid_grant' });
+        return json(200, { access_token: 'cg-access-1', refresh_token: 'cg-refresh-1', expires_in: 1, scope: 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct', id_token: idToken(body.client_id) });
+      }
+      if (body.grant_type === 'refresh_token') {
+        chatgptRefreshes++;
+        if (body.refresh_token !== `cg-refresh-${chatgptRefreshes}`) return json(400, { error: 'refresh_token_reused' });
+        return json(200, { access_token: `cg-access-${chatgptRefreshes + 1}`, refresh_token: `cg-refresh-${chatgptRefreshes + 1}`, expires_in: 3600 });
+      }
+      return json(400, { error: 'unsupported_grant_type' });
+    }
+    if (url.startsWith('/chatgpt-api/')) {
+      if (!/^Bearer cg-access-\d+$/.test(String(req.headers.authorization)) || req.headers.authorization === 'Bearer cg-access-1') { res.writeHead(401); res.end('{"error":{"message":"token expired"}}'); return; }
+      if (url === '/chatgpt-api/models') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ data: [{ slug: 'gpt-mock-sol', display_name: 'Mock Sol', visibility: 'list' }, { slug: 'gpt-hidden', visibility: 'hide' }] })); return; }
+      if (url === '/chatgpt-api/responses') {
+        if (body.store !== false || body.stream !== true || body.tools || body.max_output_tokens) { res.writeHead(400); res.end('{"error":{"message":"unsupported field"}}'); return; }
+        const lastUser = [...body.input].reverse().find((m: any) => m.role === 'user')?.content?.map((c: any) => c.text ?? '').join(' ') ?? '';
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        const send = (o: any) => res.write(`event: ${o.type}\ndata: ${JSON.stringify(o)}\n\n`);
+        if (lastUser.includes('over limit')) { send({ type: 'response.failed', response: { error: { code: 'subscription_sharing_usage_limit_exceeded', message: 'limit' } } }); res.end(); return; }
+        const d = decide(body.instructions ?? '', lastUser, null, []);
+        send({ type: 'response.output_text.delta', delta: d.text!.slice(0, 3) });
+        send({ type: 'response.output_text.delta', delta: d.text!.slice(3) });
+        send({ type: 'response.completed', response: { usage: { input_tokens: 9, output_tokens: 4 } } });
+        res.end(); return;
+      }
+    }
     res.writeHead(404); res.end();
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   const port = (server.address() as AddressInfo).port;
-  return { base: `http://127.0.0.1:${port}`, seen, close: () => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }) };
+  return { base: `http://127.0.0.1:${port}`, seen, setChatgptNonce: (n: string) => { chatgptNonce = n; }, close: () => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }) };
 }

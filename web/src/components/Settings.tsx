@@ -68,6 +68,7 @@ function Providers() {
 
   return (
     <div className="settings-body">
+      <QuickSetup onDone={load} hasWorking={list.some((p) => p.enabled && p.status === 'working')} />
       <p className="muted">MAFIA CLAUDE picks a model automatically for each request (coding, research, analysis, images…) from the providers below, in priority order, and switches to the next one if a provider fails or is rate-limited. Keys are stored encrypted on the server and never shown again. Usage is billed by each provider to your own account.</p>
       <label className="check-row">
         <input type="checkbox" checked={preferFree} onChange={(e) => toggleFree(e.target.checked)} />
@@ -83,7 +84,7 @@ function Providers() {
             return (
               <div key={c.kind} className="prov-cell">
                 <span>{c.name}</span><Status s={st} />
-                <span className="muted small">{!best ? (c.needsKey ? 'Needs your API key' : 'Needs a server URL') : st === 'working' ? 'Active and used automatically' : st === 'failed' ? 'Test failed: check key/URL' : st === 'disabled' ? 'Turned off' : 'Added, press Test'}</span>
+                <span className="muted small">{!best ? (c.signIn ? 'Sign in above' : c.needsKey ? 'Needs your API key' : 'Needs a server URL') : st === 'working' ? 'Active and used automatically' : st === 'failed' ? 'Test failed: check key/URL' : st === 'disabled' ? 'Turned off' : 'Added, press Test'}</span>
               </div>
             );
           })}
@@ -92,7 +93,7 @@ function Providers() {
       <section className="panel glass">
         <h3>Add a provider</h3>
         <div className="form-grid">
-          <label>Provider<select value={kind} onChange={(e) => setKind(e.target.value)}>{catalog.map((c) => <option key={c.kind} value={c.kind}>{c.name}</option>)}</select></label>
+          <label>Provider<select value={kind} onChange={(e) => setKind(e.target.value)}>{catalog.filter((c) => !c.signIn).map((c) => <option key={c.kind} value={c.kind}>{c.name}</option>)}</select></label>
           <label>Label (optional)<input value={label} onChange={(e) => setLabel(e.target.value)} placeholder={meta?.name} /></label>
           {(meta?.needsKey || kind === 'openai_compatible') && <label>API key{!meta?.needsKey && ' (if required)'}<input type="password" value={key} onChange={(e) => setKey(e.target.value)} autoComplete="off" placeholder="Paste key" /></label>}
           {meta?.baseUrlEditable && <label>Base URL<input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://…/v1" /></label>}
@@ -125,12 +126,88 @@ function Providers() {
                 {p.models.map((m: any) => <option key={m.id} value={m.id}>{m.label ?? m.id}</option>)}
               </select></label>
             )}
-            {p.status !== 'working' && <label>Replace API key<input type="password" placeholder="New key" onBlur={(e) => e.target.value && patch(p.id, { apiKey: e.target.value }).then(() => { e.target.value = ''; })} /></label>}
+            {p.kind !== 'chatgpt' && <label>{p.status === 'working' ? 'Change API key' : 'Replace API key (tested automatically)'}<input type="password" placeholder="Paste new key" onBlur={(e) => { const v = e.target.value.trim(); if (!v) return; setBusy(p.id); api.patch(`/providers/${p.id}`, { apiKey: v }).then((r) => { e.target.value = ''; setErr(r.ok === false ? r.error : ''); }).catch((x) => setErr(x.message)).finally(() => { setBusy(null); load(); }); }} /></label>}
           </div>
           {p.status === 'working' && <div className="muted small">Auto routing: coding → {p.effectiveModels.coding}, research → {p.effectiveModels.research}, quick tasks → {p.effectiveModels.quick}</div>}
         </section>
       ))}
     </div>
+  );
+}
+
+const FREE_KEYS: [string, string, string][] = [
+  ['Google Gemini', 'https://aistudio.google.com/apikey', 'Free · best for most people · sign in with Google → “Create API key”'],
+  ['Groq', 'https://console.groq.com/keys', 'Free · very fast Llama models'],
+  ['OpenRouter', 'https://openrouter.ai/keys', 'Free “:free” models + many paid ones'],
+];
+
+/** First-run setup: Sign in with ChatGPT, or paste any key (provider is detected and tested automatically). */
+function QuickSetup({ onDone, hasWorking }: { onDone: () => void; hasWorking: boolean }) {
+  const [key, setKey] = useState('');
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [busy, setBusy] = useState('');
+  const [cgUrl, setCgUrl] = useState('');
+  const [cb, setCb] = useState('');
+  const quick = async () => {
+    if (!key.trim()) return;
+    setBusy('key'); setMsg(null);
+    try {
+      const r = await api.post('/providers/quick', { apiKey: key.trim() });
+      setMsg(r.ok ? { ok: true, text: `${r.detected} connected ✓ ${r.provider.status_detail ?? ''} — you can chat now.` } : { ok: false, text: `${r.detected}: ${r.error}` });
+      if (r.ok) setKey('');
+    } catch (e: any) { setMsg({ ok: false, text: e.message }); }
+    setBusy(''); onDone();
+  };
+  const startCg = async () => {
+    setBusy('cg'); setMsg(null);
+    try { const r = await api.post('/providers/chatgpt/start'); setCgUrl(r.url); window.open(r.url, '_blank', 'noopener'); } catch (e: any) { setMsg({ ok: false, text: e.message }); }
+    setBusy('');
+  };
+  const finishCg = async () => {
+    setBusy('cgf'); setMsg(null);
+    try {
+      const r = await api.post('/providers/chatgpt/finish', { callbackUrl: cb.trim() });
+      setMsg(r.ok ? { ok: true, text: `ChatGPT connected ✓ ${r.provider.status_detail ?? ''} — you can chat now.` } : { ok: false, text: r.error });
+      if (r.ok) { setCb(''); setCgUrl(''); }
+    } catch (e: any) { setMsg({ ok: false, text: e.message }); }
+    setBusy(''); onDone();
+  };
+  return (
+    <section className="panel glass quick-setup">
+      <h3>{hasWorking ? 'Quick connect' : 'Start in 1 minute'}</h3>
+      <div className="qs-block">
+        <b>Option 1 · Sign in with ChatGPT</b>
+        <span className="muted small">Uses your ChatGPT Plus/Pro plan (OpenAI’s official preview). No API key. Plain chat only; tools like web search use your other providers.</span>
+        {!cgUrl ? (
+          <div><button className="btn primary" onClick={startCg} disabled={busy === 'cg'}>{busy === 'cg' ? 'Opening…' : 'Continue with ChatGPT'}</button></div>
+        ) : (
+          <>
+            <ol className="small qs-steps">
+              <li>Sign in on the OpenAI page that opened (<a href={cgUrl} target="_blank" rel="noopener">open it again</a>) and press Allow.</li>
+              <li>The browser then shows “can’t reach this page”. That is expected. Copy the full address from the address bar (starts with <code>http://127.0.0.1:1455/auth/callback?code=</code>).</li>
+              <li>Paste it here:</li>
+            </ol>
+            <div className="inline-form">
+              <input value={cb} onChange={(e) => setCb(e.target.value)} placeholder="http://127.0.0.1:1455/auth/callback?code=…" autoComplete="off" />
+              <button className="btn primary" onClick={finishCg} disabled={!cb.trim() || busy === 'cgf'}>{busy === 'cgf' ? 'Connecting…' : 'Connect'}</button>
+            </div>
+          </>
+        )}
+      </div>
+      <div className="qs-block">
+        <b>Option 2 · Paste any API key</b>
+        <span className="muted small">Gemini, Groq, OpenRouter, OpenAI or Anthropic. The app detects which one it is, picks a model your key can use, and tests it.</span>
+        <div className="inline-form">
+          <input type="password" value={key} onChange={(e) => setKey(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && quick()} placeholder="Paste key (AIza…, gsk_…, sk-or-…, sk-…, sk-ant-…)" autoComplete="off" />
+          <button className="btn primary" onClick={quick} disabled={!key.trim() || busy === 'key'}>{busy === 'key' ? 'Testing…' : 'Connect'}</button>
+        </div>
+        <div className="qs-links">
+          {FREE_KEYS.map(([n, u, d]) => <a key={n} className="btn ghost" href={u} target="_blank" rel="noopener" title={d}>Get free {n} key ↗</a>)}
+        </div>
+      </div>
+      <p className="muted small">Claude account login is not possible: Anthropic does not allow other apps to use a Claude.ai subscription. For Claude, use an Anthropic API key (Option 2).</p>
+      {msg && <div className={msg.ok ? 'small ok-text' : 'form-err'}>{msg.text}</div>}
+    </section>
   );
 }
 

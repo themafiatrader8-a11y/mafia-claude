@@ -40,5 +40,8 @@ export const config = {
   maxAgentSteps: Number(process.env.MAX_AGENT_STEPS ?? 12),
   trustProxy: process.env.TRUST_PROXY === '1',
   /** Secure cookies need HTTPS. Set COOKIE_SECURE=0 only for plain-HTTP setups on a trusted local network. */
+  /** Sign in with ChatGPT endpoints (overridable only so tests can point them at a local mock). */
+  chatgptAuthBase: (process.env.CHATGPT_AUTH_BASE ?? 'https://auth.openai.com').replace(/\/+$/, ''),
+  chatgptApiBase: (process.env.CHATGPT_API_BASE ?? 'https://api.openai.com/v1').replace(/\/+$/, ''),
   cookieSecure: process.env.COOKIE_SECURE ? process.env.COOKIE_SECURE === '1' : isProd,
 };

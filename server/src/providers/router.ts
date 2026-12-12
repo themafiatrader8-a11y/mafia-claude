@@ -2,6 +2,7 @@ import { adapterFor, PROVIDERS, type TaskKind } from './catalog.js';
 import { getSettings } from '../lib/settings.js';
 import { connOf, listProviders, markFailed, recordUsage, saveRateLimit, setCooldown, type ProviderRow } from './store.js';
 import { ProviderError, type ChatRequest, type StreamEvent } from './types.js';
+import { needsAutoTest, testProvider } from './tester.js';
 
 /** Lightweight task classifier used for model selection. Runs locally, no AI call. */
 export function classifyTask(text: string, hasImages: boolean): TaskKind {
@@ -102,14 +103,25 @@ export interface RouteChoice { provider: ProviderRow; model: string; models: str
  */
 export function costRank(kind: ProviderRow['kind'], model: string): number {
   if (kind === 'ollama') return 0;
-  if (kind === 'groq' || kind === 'gemini') return 1;
+  if (kind === 'groq' || kind === 'gemini' || kind === 'chatgpt') return 1; // free tier, or already paid via the ChatGPT plan
   if (kind === 'openai_compatible' && /:free$/.test(model)) return 1;
   return 2;
 }
 
 /** Candidates: only providers that are enabled, tested as working and not in a rate-limit cooldown. */
 export async function candidates(userId: string, task: TaskKind): Promise<RouteChoice[]> {
-  const [rows, { data }] = await Promise.all([listProviders(userId), getSettings(userId)]);
+  let [rows, { data }] = await Promise.all([listProviders(userId), getSettings(userId)]);
+  // A key that was saved but never tested (or failed a while ago for a non-key reason) is tested now,
+  // so "I added my key" is enough for chat to work.
+  // Re-checks of failed providers only hold up the message when nothing else is working.
+  const retest = rows.filter(needsAutoTest);
+  const anyWorking = rows.some((p) => p.enabled && p.status === 'working');
+  const wait = retest.filter((p) => p.status === 'not_tested' || !anyWorking);
+  for (const p of retest) if (!wait.includes(p)) void testProvider(p).catch(() => undefined);
+  if (wait.length) {
+    await Promise.all(wait.map((p) => testProvider(p).catch(() => undefined)));
+    rows = await listProviders(userId);
+  }
   const preferFree = data.routing?.preferFree !== false;
   const now = Date.now();
   const out: RouteChoice[] = [];

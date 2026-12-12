@@ -6,6 +6,7 @@ import { runSandboxedJs } from '../src/tools/code.js';
 import { Client, startApp, textOf } from './helpers.js';
 import { startMockLLM } from './mock-llm.js';
 import { startMcpServer } from './mock-mcp.js';
+import { detectKey } from '../src/routes/providers.js';
 
 let app: Awaited<ReturnType<typeof startApp>>;
 let llm: Awaited<ReturnType<typeof startMockLLM>>;
@@ -373,6 +374,71 @@ describe('routing', () => {
     expect(r.events.find((e) => e.type === 'route').model).toBe('gemini-mock-flash');
     expect(textOf(r.events)).toContain('Tool said: exit code: 0');
     await pool.query("UPDATE providers SET enabled = true WHERE status='working'");
+  });
+});
+
+describe('one-tap setup', () => {
+  let carol: Client;
+  it('a saved key works in chat without pressing Test (auto-test)', async () => {
+    carol = new Client(app.base);
+    expect((await carol.post('/auth/register', { email: 'carol@example.com', password: 'carol-password-123' })).status).toBe(201);
+    const p = (await carol.post('/providers', { kind: 'openai_compatible', label: 'Carol OpenAI', apiKey: 'k', baseUrl: `${llm.base}/openai/v1` })).body.provider;
+    expect(p.status).toBe('not_tested');
+    const chat = (await carol.post('/chats', {})).body.chat;
+    const r = await carol.stream(`/chats/${chat.id}/messages`, { text: 'auto test me' });
+    expect(textOf(r.events)).toBe('MOCK REPLY to: auto test me');
+    expect((await carol.get('/providers')).body.providers[0].status).toBe('working');
+  });
+  it('replacing a key tests it straight away', async () => {
+    const p = (await carol.get('/providers')).body.providers[0];
+    const r = await carol.patch(`/providers/${p.id}`, { apiKey: 'new-key' });
+    expect(r.body.ok).toBe(true);
+    expect(r.body.provider.status).toBe('working');
+  });
+  it('detects the provider from a pasted key', async () => {
+    expect(detectKey('AIzaSyD-abcdefghijklmnopqrstuvwxyz012')?.kind).toBe('gemini');
+    expect(detectKey('sk-ant-api03-xyz')?.kind).toBe('anthropic');
+    expect(detectKey('gsk_abc123')?.kind).toBe('groq');
+    expect(detectKey('sk-or-v1-abc')).toMatchObject({ kind: 'openai_compatible', baseUrl: 'https://openrouter.ai/api/v1' });
+    expect(detectKey('sk-proj-abc')?.kind).toBe('openai');
+    expect(detectKey('hello')).toBeNull();
+    const r = await carol.post('/providers/quick', { apiKey: 'unknown-key-format' });
+    expect(r.status).toBe(400);
+    expect(r.body.error).toContain('Pick the provider');
+  });
+  it('Sign in with ChatGPT: link, pasted callback, token refresh, chat, and plan-limit fallback', async () => {
+    config.chatgptAuthBase = `${llm.base}/chatgpt-auth`;
+    config.chatgptApiBase = `${llm.base}/chatgpt-api`;
+    const s = await carol.post('/providers/chatgpt/start');
+    const u = new URL(s.body.url);
+    expect(u.pathname).toBe('/chatgpt-auth/api/accounts/authorize');
+    for (const k of ['ext_agent_host_id', 'state', 'nonce', 'code_challenge', 'agent_name_hint']) expect(u.searchParams.get(k)).toBeTruthy();
+    expect(u.searchParams.get('client_id')).toBe('dynamic_agent_client');
+    expect(u.searchParams.get('redirect_uri')).toBe('http://127.0.0.1:1455/auth/callback');
+    expect(u.searchParams.get('scope')).toContain('chatgpt.tokens.use.direct');
+    expect(u.searchParams.get('ext_agent_host_id')).toMatch(/^urn:uuid:/);
+    llm.setChatgptNonce(u.searchParams.get('nonce')!);
+    const state = u.searchParams.get('state')!;
+    expect((await carol.post('/providers/chatgpt/finish', { callbackUrl: `http://127.0.0.1:1455/auth/callback?code=good-code&state=wrong` })).status).toBe(400);
+    expect((await bob.post('/providers/chatgpt/finish', { callbackUrl: `http://127.0.0.1:1455/auth/callback?code=good-code&state=${state}&client_id=oaiapp_mock` })).status).toBe(400);
+    // bob's attempt must not consume carol's pending sign-in
+    const f = await carol.post('/providers/chatgpt/finish', { callbackUrl: `http://127.0.0.1:1455/auth/callback?code=good-code&state=${state}&client_id=oaiapp_mock` });
+    expect(f.body.ok).toBe(true);
+    expect(f.body.provider.label).toBe('ChatGPT (plus@example.com)');
+    expect(f.body.provider.keyMask).toBe('signed in');
+    expect(f.body.provider.status_detail).toContain('gpt-mock-sol');
+    const db = (await pool.query("SELECT api_key_enc FROM providers WHERE kind='chatgpt'")).rows[0];
+    expect(db.api_key_enc).not.toContain('cg-');
+    // second sign-in reuses the issued client id
+    expect(new URL((await carol.post('/providers/chatgpt/start')).body.url).searchParams.get('client_id')).toBe('oaiapp_mock');
+
+    const chat = (await carol.post('/chats', {})).body.chat;
+    const r = await carol.stream(`/chats/${chat.id}/messages`, { text: 'hello from chatgpt plan' });
+    expect(r.events.find((e) => e.type === 'route').provider).toBe('ChatGPT (plus@example.com)');
+    expect(textOf(r.events)).toBe('MOCK REPLY to: hello from chatgpt plan');
+    const r2 = await carol.stream(`/chats/${chat.id}/messages`, { text: 'over limit please' });
+    expect(textOf(r2.events)).toBe('MOCK REPLY to: over limit please');
+    expect(r2.events.find((e) => e.type === 'route' && e.provider === 'Carol OpenAI')).toBeTruthy();
   });
 });
 
