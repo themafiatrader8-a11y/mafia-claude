@@ -4,6 +4,7 @@ import type { ProviderConn } from '../providers/types.js';
 import { saveFile } from '../lib/storage.js';
 import { getSettings } from '../lib/settings.js';
 import type { ToolDef } from './types.js';
+import { MEDIA_PRICES, paidCallBlocked, recordPaidSpend } from '../providers/budget.js';
 
 /** Pollinations: free AI images with a free account key (enter.pollinations.ai). */
 const POLLINATIONS_URL = () => (process.env.POLLINATIONS_URL ?? 'https://gen.pollinations.ai').replace(/\/+$/, '');
@@ -113,15 +114,20 @@ export const generateImage: ToolDef<typeof ImgIn> = {
         else errors.push(`Pollinations: HTTP ${r.status}${r.status === 401 || r.status === 403 ? ' (key rejected)' : r.status === 402 || r.status === 429 ? ' (free daily allowance used up, try later)' : ''}`);
       } catch (e: any) { errors.push(`Pollinations: ${e.message}`); }
     }
-    if (m.openai) {
+    // Paid paths only when the free one did not deliver, and only within the monthly budget.
+    let block = !png && m.openai ? await paidCallBlocked(ctx.userId, MEDIA_PRICES.openaiImage, 'OpenAI image') : null;
+    if (block) errors.push(block);
+    if (!png && m.openai && !block) {
       const r = await fetch(`${m.openai.baseUrl}/images/generations`, { method: 'POST', signal: ctx.signal,
         headers: { 'content-type': 'application/json', authorization: `Bearer ${m.openai.apiKey}` },
         body: JSON.stringify({ model: 'gpt-image-1', prompt: args.prompt, size: args.size ?? '1024x1024', n: 1 }) });
       const j: any = await r.json().catch(() => ({}));
-      if (r.ok && j.data?.[0]?.b64_json) png = Buffer.from(j.data[0].b64_json, 'base64');
+      if (r.ok && j.data?.[0]?.b64_json) { png = Buffer.from(j.data[0].b64_json, 'base64'); await recordPaidSpend(ctx.userId, 'openai', 'gpt-image-1', MEDIA_PRICES.openaiImage, true); }
       else errors.push(`OpenAI: HTTP ${r.status} ${j?.error?.message ?? ''}`.trim());
     }
-    if (!png && m.gemini) {
+    block = !png && m.gemini ? await paidCallBlocked(ctx.userId, MEDIA_PRICES.geminiImage, 'Gemini image') : null;
+    if (block) errors.push(block);
+    if (!png && m.gemini && !block) {
       const model = geminiModel(m.gemini.models, [/^gemini-[\d.]+-flash-image$/, /^gemini-.*flash.*image(?!.*preview)/, /^gemini-.*image/], 'gemini-2.5-flash-image');
       ctx.progress?.(`Generating with ${model}`);
       try {
@@ -131,7 +137,7 @@ export const generateImage: ToolDef<typeof ImgIn> = {
           generationConfig: { responseModalities: ['TEXT', 'IMAGE'], imageConfig: { aspectRatio: aspect } },
         }, ctx.signal);
         const part = inlinePart(j, 'image/');
-        if (part) { png = Buffer.from(part.data, 'base64'); mime = part.mime; } else errors.push('Gemini returned no image (the prompt may have been blocked).');
+        if (part) { png = Buffer.from(part.data, 'base64'); mime = part.mime; await recordPaidSpend(ctx.userId, 'gemini', model, MEDIA_PRICES.geminiImage, true); } else errors.push('Gemini returned no image (the prompt may have been blocked).');
       } catch (e) { errors.push(mediaFail('Gemini image', 'Gemini', e)); }
     }
     if (!png) return { content: `Image generation failed. ${errors.join(' | ')}`, isError: true };
@@ -239,6 +245,9 @@ export const generateVideo: ToolDef<typeof VidIn> = {
     let model = '';
     const errors: string[] = [];
     for (const id of VEO_MODELS) {
+      const est = MEDIA_PRICES.veoPerSecond(id) * MEDIA_PRICES.veoSeconds;
+      const block = await paidCallBlocked(ctx.userId, est, `Veo video (${id})`);
+      if (block) { errors.push(block); continue; }
       const r = await fetch(`${g.baseUrl}/v1beta/models/${id}:predictLongRunning`, { method: 'POST', signal: ctx.signal, headers,
         body: JSON.stringify({ instances: [{ prompt: args.prompt }], parameters: { aspectRatio: args.aspect_ratio ?? '16:9' } }) });
       const j: any = await r.json().catch(() => ({}));
@@ -264,6 +273,8 @@ export const generateVideo: ToolDef<typeof VidIn> = {
     if (!String(uri).startsWith(g.baseUrl) && !/^https:\/\/generativelanguage\.googleapis\.com\//.test(uri)) return { content: 'Unexpected video address returned; not downloaded.', isError: true };
     const v = await fetch(uri, { headers: { 'x-goog-api-key': g.apiKey ?? '' }, redirect: 'follow', signal: ctx.signal });
     if (!v.ok) return { content: `Video download failed: HTTP ${v.status}`, isError: true };
+    // Veo charges for the generated video once the job succeeds.
+    await recordPaidSpend(ctx.userId, 'gemini', model, MEDIA_PRICES.veoPerSecond(model) * MEDIA_PRICES.veoSeconds, true);
     const f = await saveFile(ctx.userId, ctx.projectId, `video-${Date.now()}.mp4`, 'video/mp4', Buffer.from(await v.arrayBuffer()), 'generated');
     return { content: `Video created with ${model} (file id ${f.id}). It is shown to the user.`, display: { files: [{ id: f.id, name: f.name, mime: f.mime }] } };
   },

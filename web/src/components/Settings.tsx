@@ -164,12 +164,34 @@ function BudgetPanel() {
       </div>
       <p className="muted small">
         Order: free AIs first, then cheap strong models (Gemini Flash, DeepSeek…) through a pay-per-use key such as OpenRouter. Premium models (Claude, GPT-5, Gemini Pro) are used for coding/analysis, and only as a last resort for other chats; they pause from 80% of the budget. At 100% paid AIs stop until next month and only free ones answer.
-        {' '}Spend is estimated from token counts × list prices; your provider's dashboard shows the real bill (set a credit limit there too). Images/video made with a paid key are not counted here.
+        {' '}Every paid call is estimated before it starts and skipped if it would cross the budget (chat models, paid images, Veo video); the server enforces this, not just this screen. Spend is estimated from token counts × list prices; your provider's dashboard shows the real bill (set a credit limit there too). Raising the budget here is the only way to allow more spending.
         {' '}{money(b.monthlyInr)} covers a lot of everyday chat on cheap models, but only limited heavy Claude use.
       </p>
       {!b.hasPaidProvider && <p className="small warn-text">No pay-per-use key added yet, so nothing is spent. For better answers within budget, create an OpenRouter key (openrouter.ai/keys), add credit, and paste it above.</p>}
+      <Ledger money={money} />
       {err && <div className="form-err">{err}</div>}
     </section>
+  );
+}
+
+/** This month's paid calls, newest first. */
+function Ledger({ money }: { money: (x: number) => string }) {
+  const [rows, setRows] = useState<any[] | null>(null);
+  const [open, setOpen] = useState(false);
+  useEffect(() => { if (open && !rows) api.get('/providers/budget/ledger').then((r) => setRows(r.rows)).catch(() => setRows([])); }, [open, rows]);
+  return (
+    <div className="ledger">
+      <button className="btn ghost small" onClick={() => setOpen(!open)}>{open ? 'Hide' : 'Show'} spend ledger</button>
+      {open && rows && (rows.length === 0 ? <p className="muted small">No paid calls this month. Everything so far was free.</p> : (
+        <table className="ledger-table">
+          <thead><tr><th>When</th><th>Provider</th><th>Model</th><th>Tokens</th><th>Cost</th></tr></thead>
+          <tbody>{rows.map((r, i) => (
+            <tr key={i}><td>{new Date(r.at).toLocaleString()}</td><td>{r.provider ?? '—'}</td><td>{r.model ?? '—'}</td>
+              <td>{r.inputTokens || r.outputTokens ? `${r.inputTokens} / ${r.outputTokens}` : '—'}</td><td>{money(r.costInr)}</td></tr>
+          ))}</tbody>
+        </table>
+      ))}
+    </div>
   );
 }
 

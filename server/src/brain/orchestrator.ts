@@ -12,6 +12,8 @@ import { resolveTools, type ResolvedTool } from '../tools/registry.js';
 import { untrusted, type ToolResult } from '../tools/types.js';
 import { delegateTool } from './agents.js';
 import { executeTool, modelTurn } from './loop.js';
+import { checkpoint, ensureTask, finishTask, backoffMs, MAX_AUTO_ATTEMPTS, MAX_TASK_STEPS, publicTask, savePlan, type PlanStep, type TaskRow } from './tasks.js';
+import { MEDIA_PRICES } from '../providers/budget.js';
 
 export interface DbMessage {
   id: string; seq: string; chat_id: string; role: 'user' | 'assistant' | 'tool'; status: string; meta: any; created_at: string;
@@ -27,7 +29,9 @@ export type BrainEvent =
   | { type: 'tool_start'; messageId: string; callId: string; tool: string; toolName: string; args: unknown }
   | { type: 'tool_progress'; callId: string; note: string }
   | { type: 'confirm'; messageId: string; callId: string; tool: string; toolName: string; args: unknown; reason: string }
-  | { type: 'error'; error: string; code?: string }
+  | { type: 'error'; error: string; code?: string; retryAt?: string }
+  | { type: 'task'; task: ReturnType<typeof publicTask> }
+  | { type: 'plan'; plan: PlanStep[] }
   | { type: 'done'; status: string };
 
 type Emit = (e: BrainEvent) => void;
@@ -119,7 +123,8 @@ async function buildSystem(userId: string, chat: { project_id: string | null }, 
     ``,
     `How to work:`,
     `- Simple questions: answer directly.`,
-    `- Multi-step tasks: start with a short numbered plan (2–6 steps), then execute it with tools, then verify (run code, re-read output, compare sources) before answering.`,
+    `- Multi-step tasks: first call update_plan with 2–8 short steps, then execute them with tools, marking each step in_progress/done with update_plan as you go, then verify (run code, re-read output, compare sources) before answering. Keep working through the steps without stopping to ask unless you truly need the user's input or approval.`,
+    `- Long tasks are saved step by step and resume automatically after interruptions; never redo a step whose result is already in the chat.`,
     `- Do the task when a tool can do it; do not just explain how. Deliver files with create_file when the user wants a document, code project or page.`,
     `- If a tool fails, read the error and try a different approach once or twice; then explain what failed.`,
     `- Never claim you did something a tool did not actually do. Never invent tool results, numbers, sources or links.`,
@@ -158,7 +163,7 @@ export function stopChat(chatId: string): boolean {
 }
 export function isRunning(chatId: string): boolean { return running.has(chatId); }
 
-interface RunOpts { userId: string; chatId: string; emit: Emit; signal: AbortSignal; decision?: { callId: string; approve: boolean } }
+interface RunOpts { userId: string; chatId: string; emit: Emit; signal: AbortSignal; decision?: { callId: string; approve: boolean }; /** true when the scheduler resumes a queued/interrupted task. */ auto?: boolean; task?: TaskRow }
 
 export async function runChat(opts: RunOpts): Promise<void> {
   const { userId, chatId, emit } = opts;
@@ -166,26 +171,67 @@ export async function runChat(opts: RunOpts): Promise<void> {
   const ctrl = new AbortController();
   opts.signal.addEventListener('abort', () => ctrl.abort(), { once: true });
   running.set(chatId, ctrl);
+  // Every answer is a task with saved progress. The final "done" is held back until the task row is updated,
+  // so the client gets the task state (e.g. "queued, retrying at 10:42") before the stream ends.
+  let doneStatus: string | undefined;
+  let lastErr: { error: string; code?: string; retryAt?: string } | undefined;
+  const wrapped: Emit = (e) => {
+    if (e.type === 'done') { doneStatus = e.status; return; }
+    if (e.type === 'error') lastErr = e;
+    emit(e);
+  };
+  let task: TaskRow | undefined;
   try {
-    await loop({ ...opts, signal: ctrl.signal });
+    const lastUser = await one<{ id: string }>(`SELECT id FROM messages WHERE chat_id=$1 AND user_id=$2 AND role='user' ORDER BY seq DESC LIMIT 1`, [chatId, userId]);
+    if (lastUser) { task = await ensureTask(userId, chatId, lastUser.id, !!opts.auto); emit({ type: 'task', task: publicTask(task) }); }
+    await loop({ ...opts, emit: wrapped, signal: ctrl.signal, task });
+  } catch (e) {
+    console.error(e);
+    wrapped({ type: 'error', error: 'Something went wrong on the server while answering. It will retry automatically, or tap Retry.', code: 'server_error' });
+    doneStatus = 'error';
   } finally {
     running.delete(chatId);
+    if (task) {
+      const t = await settleTask(task, doneStatus ?? 'error', lastErr).catch(() => undefined);
+      if (t) emit({ type: 'task', task: publicTask(t) });
+    }
+    emit({ type: 'done', status: doneStatus ?? 'error' });
   }
 }
 
-async function loop({ userId, chatId, emit, signal, decision }: RunOpts): Promise<void> {
+/** Errors worth an automatic retry later: limits and temporary provider/server trouble. */
+const RETRYABLE = new Set(['all_limited', 'provider_error', 'budget_over', 'server_error']);
+
+async function settleTask(task: TaskRow, status: string, err?: { error: string; code?: string; retryAt?: string }): Promise<TaskRow | undefined> {
+  const cur = await one<TaskRow>('SELECT * FROM tasks WHERE id=$1', [task.id]);
+  if (!cur || cur.status === 'superseded' || cur.status === 'cancelled') return cur;
+  if (status === 'complete') return finishTask(task.id, 'done');
+  if (status === 'awaiting_confirmation') return finishTask(task.id, 'waiting');
+  if (status === 'stopped') return finishTask(task.id, 'stopped');
+  if (status === 'step_limit' || status === 'loop_detected') return finishTask(task.id, 'done');
+  if (err?.code && RETRYABLE.has(err.code) && cur.attempts < MAX_AUTO_ATTEMPTS) {
+    const at = Math.max(Date.now() + backoffMs(cur.attempts), err.retryAt ? new Date(err.retryAt).getTime() + 5000 : 0);
+    return finishTask(task.id, 'queued', { error: err.error, retryAt: new Date(at) });
+  }
+  return finishTask(task.id, 'failed', { error: err?.error ?? status });
+}
+
+async function loop({ userId, chatId, emit, signal, decision, task: job }: RunOpts): Promise<void> {
   const chat = await one<{ id: string; project_id: string | null }>('SELECT id, project_id FROM chats WHERE id=$1 AND user_id=$2', [chatId, userId]);
   if (!chat) { emit({ type: 'error', error: 'Chat not found' }); emit({ type: 'done', status: 'error' }); return; }
 
   const { tools: baseTools, unavailable } = await resolveTools(userId);
-  const tools = [...baseTools, delegateTool()];
+  const tools = [...baseTools, delegateTool(), ...(job ? [planTool(job.id, emit)] : [])];
   const byId = new Map(tools.map((t) => [t.id, t]));
   const ctxBase = { userId, chatId, projectId: chat.project_id, signal, depth: 0 };
 
   let pendingDecision = decision;
   let emptyRetries = 0;
   let warnedBudget = false;
-  for (let step = 0; step < config.maxAgentSteps; step++) {
+  // Long tasks: up to MAX_TASK_STEPS model steps in one go (each saved as a checkpoint); a repeat guard stops loops.
+  const recentCalls: string[] = [];
+  for (let step = 0; step < MAX_TASK_STEPS; step++) {
+    if (step > 0 && step % config.maxAgentSteps === 0 && job) await q('UPDATE tasks SET segments = segments + 1 WHERE id=$1', [job.id]);
     const history = await chatMessages(chatId);
     const lastUser = [...history].reverse().find((m) => m.role === 'user');
     if (!lastUser) { emit({ type: 'error', error: 'Nothing to answer' }); emit({ type: 'done', status: 'error' }); return; }
@@ -241,6 +287,7 @@ async function loop({ userId, chatId, emit, signal, decision }: RunOpts): Promis
       const meta = { task, step, provider: route?.providerLabel, providerKind: route?.providerKind, model: route?.model, stopReason: r.value.stopReason, ...(switched.length ? { switched } : {}),
         ...(budgetNow ? { costUsd: costUsdTurn, costInr: costUsdTurn * budgetNow.usdInr } : {}) };
       await updateMessage(msg.id, { text, toolCalls: calls, ...(r.value.providerData ? { providerData: r.value.providerData } : {}) }, 'complete', meta);
+      if (job) await checkpoint(job.id, chatId);
       if (r.value.stopReason === 'max_tokens' || r.value.stopReason === 'length' || r.value.stopReason === 'MAX_TOKENS') {
         emit({ type: 'error', error: 'The reply hit the output length limit and may be cut off.', code: 'max_tokens' });
       }
@@ -254,7 +301,8 @@ async function loop({ userId, chatId, emit, signal, decision }: RunOpts): Promis
       }
       const err = e instanceof NoProviderError || e instanceof AllLimitedError || e instanceof BudgetError ? e.message : friendlyProviderError(e);
       await updateMessage(msg.id, { text, toolCalls: [], error: err }, 'error', meta);
-      emit({ type: 'error', error: err, code: e instanceof NoProviderError ? 'no_provider' : e instanceof AllLimitedError ? 'all_limited' : e instanceof BudgetError ? 'budget_over' : 'provider_error' });
+      emit({ type: 'error', error: err, code: e instanceof NoProviderError ? 'no_provider' : e instanceof AllLimitedError ? 'all_limited' : e instanceof BudgetError ? 'budget_over' : 'provider_error',
+        ...(e instanceof AllLimitedError && e.backAt ? { retryAt: e.backAt.toISOString() } : {}) });
       emit({ type: 'done', status: 'error' });
       return;
     }
@@ -277,9 +325,17 @@ async function loop({ userId, chatId, emit, signal, decision }: RunOpts): Promis
       return;
     }
     if (!calls.length) { emit({ type: 'done', status: 'complete' }); return; }
+    // Same tool call with the same input three turns in a row = the model is stuck; stop instead of burning quota.
+    recentCalls.push(JSON.stringify(calls.map((c) => [c.name, c.args])));
+    if (recentCalls.length >= 3 && recentCalls.slice(-3).every((x) => x === recentCalls.at(-1))) {
+      await insertMessage(chatId, userId, 'assistant', { text: 'I was repeating the same step without progress, so I stopped here. Tell me how you want to continue, or tap Retry.', toolCalls: [] }, 'complete', { system: true });
+      emit({ type: 'done', status: 'loop_detected' });
+      return;
+    }
     // loop continues: step 1 will execute the new calls
   }
-  await insertMessage(chatId, userId, 'assistant', { text: `I stopped after ${config.maxAgentSteps} steps to avoid running forever. Say "continue" if you want me to keep going.`, toolCalls: [] }, 'complete', { system: true });
+  // Long task: the progress is saved; the task continues automatically in a new segment (see settleTask).
+  await insertMessage(chatId, userId, 'assistant', { text: `I stopped after ${MAX_TASK_STEPS} steps to avoid running forever. All progress is saved: say "continue" if you want me to keep going.`, toolCalls: [] }, 'complete', { system: true });
   emit({ type: 'done', status: 'step_limit' });
 }
 
@@ -314,11 +370,47 @@ async function runCalls(assistant: DbMessage, open: ToolCall[], byId: Map<string
       continue;
     }
     const t = byId.get(c.name)!;
+    let reason = t.source === 'mcp' ? 'This connector action can change data outside MAFIA CLAUDE.' : t.id === 'remember' ? 'Save this to your memory?' : 'This action needs your approval.';
+    if (t.id === 'generate_video') {
+      const b = await budgetState(userId);
+      const lo = MEDIA_PRICES.veoPerSecond('fast') * MEDIA_PRICES.veoSeconds * b.usdInr;
+      reason = `PAID: about ${inr(lo)} per 8-second video (Veo Fast, estimate), charged by Google to your Gemini key and counted in your ${inr(b.monthlyInr)} budget (${inr(b.left)} left). It is skipped automatically if it would go over the budget.`;
+    }
     await q(`UPDATE messages SET status='awaiting_confirmation', meta = meta || $2 WHERE id=$1`, [assistant.id, JSON.stringify({ pendingCallId: c.id })]);
     emit({ type: 'confirm', messageId: assistant.id, callId: c.id, tool: c.name, toolName: t.name, args: c.args,
-      reason: t.source === 'mcp' ? 'This connector action can change data outside MAFIA CLAUDE.' : t.id === 'remember' ? 'Save this to your memory?' : 'This action needs your approval.' });
+      reason });
     return true;
   }
   await q(`UPDATE messages SET status='complete', meta = meta - 'pendingCallId' WHERE id=$1 AND status='awaiting_confirmation'`, [assistant.id]);
   return false;
+}
+
+// ------------------------------------------------------------------ plan checklist
+
+const STEP_STATES = ['pending', 'in_progress', 'done', 'failed'] as const;
+
+/** Lets the brain keep a visible checklist for multi-step work; saved on the task so it survives a resume. */
+function planTool(taskId: string, emit: Emit): ResolvedTool {
+  return {
+    id: 'update_plan', name: 'Plan', category: 'agents', source: 'agent', permission: 'auto',
+    description: 'Show or update the step-by-step plan for a multi-step task as a checklist the user sees. Send the FULL list each time (2–8 short steps) with each step\'s status: pending, in_progress, done or failed. Not needed for simple one-step answers.',
+    schema: { type: 'object', properties: { steps: { type: 'array', items: { type: 'object', properties: { title: { type: 'string' }, status: { type: 'string', enum: [...STEP_STATES] } }, required: ['title', 'status'] } } }, required: ['steps'] },
+    needsConfirm: () => false,
+    validate: (a: any) => {
+      if (!a || !Array.isArray(a.steps) || !a.steps.length || a.steps.length > 12) return { ok: false, error: 'steps must be a list of 1–12 items' };
+      const steps: PlanStep[] = [];
+      for (const x of a.steps) {
+        if (!x || typeof x.title !== 'string' || !x.title.trim()) return { ok: false, error: 'each step needs a title' };
+        steps.push({ title: x.title.trim().slice(0, 140), status: (STEP_STATES as readonly string[]).includes(x.status) ? x.status : 'pending' });
+      }
+      return { ok: true, value: { steps } };
+    },
+    execute: async (args: { steps: PlanStep[] }) => {
+      await savePlan(taskId, args.steps);
+      emit({ type: 'plan', plan: args.steps });
+      const done = args.steps.filter((x) => x.status === 'done').length;
+      return { content: `Plan saved (${done}/${args.steps.length} done). Continue with the next step.`, display: { plan: args.steps } as any };
+    },
+    timeoutMs: 10_000,
+  };
 }

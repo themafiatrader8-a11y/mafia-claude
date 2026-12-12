@@ -333,10 +333,22 @@ describe('routing', () => {
     // At 80-100% of the budget: premium paused, cheap continues, warning shown.
     const spent = (await dave.get('/providers/budget')).body.spentInr;
     expect(spent).toBeGreaterThan(0);
-    await dave.put('/settings', { budget: { monthlyInr: spent / 0.9 } });
+    const daveId = (await pool.query(`SELECT id FROM users WHERE email='dave-budget@example.com'`)).rows[0].id;
+    await pool.query(`INSERT INTO usage_events(user_id, provider_kind, model, ok, cost_usd) VALUES ($1,'openai_compatible','earlier',true,1.5)`, [daveId]); // ≈ ₹132 of ₹159
     const r3 = await dave.stream(`/chats/${id}/messages`, { text: 'debug more code' });
     expect(r3.events.filter((e) => e.type === 'route').map((e) => e.model)).toEqual(['google/gemini-2.5-flash']);
     expect(r3.events.find((e) => e.type === 'error' && e.code === 'budget_warn')).toBeTruthy();
+    // Estimate before the call: a paid call that would cross the cap is skipped even below 100%.
+    const left = (await dave.get('/providers/budget')).body;
+    await dave.put('/settings', { budget: { monthlyInr: left.spentInr + 0.05 } });
+    const r35 = await dave.stream(`/chats/${id}/messages`, { text: 'hello cheap' });
+    expect(r35.events.some((e) => e.type === 'route')).toBe(false);
+    expect(r35.events.find((e) => e.type === 'fallback').reason).toMatch(/would go over the monthly budget/);
+    expect(r35.events.find((e) => e.type === 'error').code).toBe('budget_over');
+    // Ledger lists the paid calls of this month.
+    const led = (await dave.get('/providers/budget/ledger')).body;
+    expect(led.rows.length).toBeGreaterThanOrEqual(3);
+    expect(led.rows.every((r: any) => r.costUsd > 0)).toBe(true);
     // Over the cap: no paid call at all, honest message.
     await dave.put('/settings', { budget: { monthlyInr: 0.0001 } });
     const r4 = await dave.stream(`/chats/${id}/messages`, { text: 'hello again' });
@@ -441,6 +453,11 @@ describe('routing', () => {
     expect(vidMsg.content.display.files[0].mime).toBe('video/mp4');
     const veoCall = llm.seen.find((s) => s.path.includes(':predictLongRunning'))!;
     expect(veoCall.body.parameters.aspectRatio).toBe('9:16');
+    // Paid Gemini image and Veo video are counted in the ₹159 budget ledger (chat on Gemini stays free).
+    const ledger = (await alice.get('/providers/budget/ledger')).body.rows.map((r: any) => r.model);
+    expect(ledger.some((m: string) => /veo/.test(m))).toBe(true);
+    expect(ledger.some((m: string) => /image/.test(m))).toBe(true);
+    expect(confirm.reason).toMatch(/PAID: about ₹\d+ per 8-second video/);
     await pool.query("UPDATE providers SET enabled = true WHERE status='working'");
   });
 

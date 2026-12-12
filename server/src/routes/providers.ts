@@ -5,7 +5,7 @@ import { one, q } from '../db/pool.js';
 import { encryptSecret, maskSecret, decryptSecret } from '../lib/crypto.js';
 import { HttpError, parse } from '../lib/http.js';
 import { audit } from '../lib/audit.js';
-import { budgetState } from '../providers/budget.js';
+import { budgetState, spendLedger } from '../providers/budget.js';
 import { PROVIDERS } from '../providers/catalog.js';
 import { getProvider, listProviders, type ProviderRow } from '../providers/store.js';
 import { pickModel } from '../providers/router.js';
@@ -189,6 +189,12 @@ providersRouter.get('/budget', async (req, res) => {
   const b = await budgetState(req.user!.id);
   const paid = (await listProviders(req.user!.id)).some((p) => p.enabled && p.status === 'working' && !['gemini', 'groq', 'ollama', 'chatgpt'].includes(p.kind));
   res.json({ ...b, hasPaidProvider: paid });
+});
+
+/** Spend ledger: every paid call this month with its estimated cost (chat models, paid images, AI video). */
+providersRouter.get('/budget/ledger', async (req, res) => {
+  const { state, rows } = await spendLedger(req.user!.id);
+  res.json({ budget: state, rows, note: 'Estimates from token counts and list prices. Your provider\'s own billing page is the real bill.' });
 });
 
 /** Local machine info for deciding which local models can run. */
