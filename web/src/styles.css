@@ -357,6 +357,12 @@ details summary { cursor: pointer; color: var(--muted); }
 .pre-line { white-space: pre-line; }
 .pool { display: flex; flex-direction: column; gap: 4px; }
 
+/* Free tools page */
+.free-table { display: grid; gap: 12px; }
+.free-row { display: grid; gap: 3px; padding-bottom: 10px; border-bottom: 1px solid rgba(255,255,255,.07); }
+.free-row:last-child { border-bottom: 0; padding-bottom: 0; }
+.free-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.icon-btn.tiny.on { color: var(--accent, #a78bfa); }
 /* MCP catalog */
 .tiny { font-size: 11.5px; }
 .totals { flex-direction: row; align-items: center; gap: 16px; }

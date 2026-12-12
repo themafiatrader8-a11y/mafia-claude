@@ -147,6 +147,19 @@ A saved key never needs a manual Test: chat tests untested providers automatical
 
 Free keys have small per-model limits (Gemini free keys often have **no** quota for Pro models). MAFIA CLAUDE picks Flash-type models by default, and when a model answers "quota exceeded" (HTTP 429) it tries up to two other models of the same key, remembers which model is out of quota, and only then moves to your next provider. **Test** in Settings checks the model chat will really use.
 
+## Free tools (no payment)
+
+Settings → **Free tools** lists every capability with an honest label: **Free** (nothing needed), **Free with free key** (free sign-up, no card) or **Not possible free**.
+
+- **Web search**: DuckDuckGo with Wikipedia as backup, on by default, no key. Best effort (DuckDuckGo can rate-limit busy servers).
+- **Make a video from chat** (`make_video`): the AI writes a storyboard and the server renders an MP4 with a title card, captions (Hindi + English font), fades, synthesized background music, 9:16 / 16:9 / 1:1. AI pictures need a free Pollinations key (enter.pollinations.ai); voiceover needs a free Gemini key. Follow-up messages ("caption bada karo", "music hatao") re-render with the same pictures.
+- **Edit videos** (`edit_video`): trim, join, speed, resize to 9:16/16:9/1:1, mute, add music, extract MP3, GIF, image slideshow. Uses FFmpeg from the `ffmpeg-static` package (override with `FFMPEG_PATH`).
+- **Images**: Pollinations with a free key, tried before any paid provider.
+- **Read aloud**: speaker button on every reply (browser/phone voice, offline).
+- **Not possible free**: photo-real AI video (Veo, Sora…), voice cloning, real phone calls/SMS, social media analytics.
+
+Optional env overrides for self-hosting/tests: `FREE_DDG_URL`, `FREE_WIKI_URL`, `POLLINATIONS_URL`.
+
 ## Architecture
 
 ```
