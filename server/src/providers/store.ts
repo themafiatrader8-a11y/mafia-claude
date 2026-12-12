@@ -12,7 +12,7 @@ export interface ProviderRow {
 
 export function connOf(row: ProviderRow): ProviderConn {
   const base = (row.base_url || PROVIDERS[row.kind].defaultBaseUrl).replace(/\/+$/, '');
-  return { kind: row.kind, baseUrl: base, apiKey: decryptSecret(row.api_key_enc) };
+  return { kind: row.kind, baseUrl: base, apiKey: decryptSecret(row.api_key_enc), providerId: row.id };
 }
 
 export async function listProviders(userId: string): Promise<ProviderRow[]> {

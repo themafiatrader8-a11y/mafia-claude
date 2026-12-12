@@ -40,9 +40,11 @@ export interface ProviderConn {
   kind: ProviderKind;
   baseUrl: string;
   apiKey: string | null;
+  /** Saved provider row id; lets sign-in providers persist refreshed tokens. */
+  providerId?: string;
 }
 
-export type ProviderKind = 'anthropic' | 'openai' | 'gemini' | 'groq' | 'openai_compatible' | 'ollama';
+export type ProviderKind = 'anthropic' | 'openai' | 'gemini' | 'groq' | 'openai_compatible' | 'ollama' | 'chatgpt';
 
 export interface ModelInfo { id: string; label?: string; vision?: boolean }
 

@@ -42,7 +42,7 @@ export function createApp() {
     res.json({ ok: db === 'ok', db, name: 'MAFIA CLAUDE', version: '0.1.0' });
   });
   api.use('/auth', authRouter);
-  const sendLimiter = rateLimit({ windowMs: 60_000, limit: 30, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Slow down: too many messages per minute' },
+  const sendLimiter = rateLimit({ windowMs: 60_000, limit: config.sendLimitPerMin, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Slow down: too many messages per minute' },
     keyGenerator: (req) => req.user?.id ?? ipKeyGenerator(req.ip ?? '0.0.0.0') });
   api.use('/chats', requireUser, (req, res, next) => (req.method === 'POST' && /\/(messages|regenerate|edit|decision)/.test(req.path) ? sendLimiter(req, res, next) : next()), chatsRouter);
   api.use('/projects', requireUser, projectsRouter);

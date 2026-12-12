@@ -14,14 +14,16 @@ own codebase, database, auth and deployment.
 | Auth (register, login, sessions, password change) | Working | scrypt hashes, httpOnly session cookies, CSRF header, rate limits. Tested. |
 | Chat: streaming, history, rename, delete, search, stop, regenerate, edit & resend | Working | Tested end to end. |
 | Provider adapters: Anthropic, OpenAI, Gemini, Groq, OpenAI-compatible, Ollama | Partially working | Wire formats of Anthropic, OpenAI-style and Gemini tested against a local **test-only mock**. No real API key was available, so no real provider has been called yet. Groq and Ollama use the OpenAI-style adapter (Ollama model listing uses `/api/tags`). |
-| Routing: task-based model choice, priorities, fallback, rate-limit cooldown, usage tracking | Working (mock-tested) | Only providers whose connection test passed are used. |
+| Routing: task-based model choice, priorities, free-models-first, same-provider model fallback, rate-limit cooldown, usage tracking | Working (mock-tested) | Only providers whose connection test passed are used. "Free models first" (on by default, switch in Settings → AI Providers) tries Ollama, Gemini, Groq and `:free` OpenRouter-style models before paid ones. A real free Gemini key was used live on Render (it showed the Pro-quota bug fixed in PR 2). |
 | Tool registry + tool-calling loop (multi-step) | Working | Built-ins: browse page, call API, run JavaScript (sandbox), list/read/search files, create file, save memory. |
 | Web search | Not connected | Needs a Tavily or Brave key, or a SearXNG URL, in Settings → Web search. Code path not tested against the real services. |
-| Image generation, text-to-speech, speech-to-text | Not connected | Use the user's OpenAI provider. Not tested (no key). Voice input also works through the browser's speech recognition where available (Chrome/Edge/Android). |
-| Video generation | Not connected | No video provider is integrated. The assistant says so. |
+| Text-to-speech, speech-to-text (mic) | Working (mock-tested) | Gemini (free tier has TTS and transcription) or OpenAI. The mic records, converts to 16 kHz WAV in the browser and transcribes on the server; checked in Chrome with a fake microphone. Not yet called with a real key. |
+| Image generation | Partially working | OpenAI `gpt-image-1`, or Gemini image models (**need billing on the Gemini key**; free keys have no image quota). Mock-tested only. |
+| Video generation | Partially working | Google Veo through the Gemini key (**paid only, no free tier**). Asks for approval before every video. Mock-tested only (start → poll → download). |
+| Music / sound effects | Not connected | Not integrated (Google Lyria is paid-only). |
 | MCP connectors (remote HTTP: Streamable HTTP, SSE fallback) | Working | Tested with a real MCP server (official SDK): auth, discovery, auto-routing, approval for write tools, disconnect. stdio servers are intentionally not supported (security). |
 | MCP catalog (Settings > Connectors) | Working | Search the official public MCP Registry (registry.modelcontextprotocol.io, free, no key), filter by "no key needed", one-tap add with a key form, automatic connection test, and a live count of tools that actually work. Servers that need an OAuth sign-in are not supported yet and show as failed. |
-| Specialist agents (research, coding, debugging, analysis, documents, planning) | Working (mock-tested) | Run their own tool loop under the brain; only get tools that need no approval. |
+| Specialist agents (research, web research, coding, debugging, analysis, documents, planning) | Working (mock-tested) | Run their own tool loop under the brain; only get tools that need no approval. |
 | Projects, files (upload, PDF/DOCX/text parsing, search, download), memory | Working | Per-user isolation tested. |
 | Security: encrypted secrets, SSRF guard, sandbox, audit log, untrusted-content wrapping | Working | Tested. See "Security notes" for limits. |
 | UI (desktop, tablet, phone) | Working | Checked in Chrome at 1440×900, 820×1180 and 390×844. |
@@ -118,10 +120,25 @@ All server settings live in `.env` (see `.env.example`):
 | `MAX_OUTPUT_TOKENS` | no | 8192 | Max tokens per model step |
 | `MAX_AGENT_STEPS` | no | 12 | Max plan/act steps per message |
 | `MCP_REGISTRY_URL` | no | https://registry.modelcontextprotocol.io | MCP Registry used by the connector catalog |
+| `SEND_LIMIT_PER_MIN` | no | 30 | Chat messages per user per minute |
 | `ALLOW_PRIVATE_FETCH` | no | 0 | `1` lets tools/MCP reach private network addresses (dev only) |
 
 AI provider keys, search keys and MCP tokens are **not** env vars: each user adds them in Settings and they are stored
 encrypted per user. Each provider bills its own usage to that key; MAFIA CLAUDE does not bypass any limit or billing.
+
+## Connect an AI in one step
+
+Settings → AI Providers → **Start in 1 minute**:
+
+- **Paste any API key.** The app detects the service from the key (`AIza…` Gemini, `gsk_…` Groq, `sk-or-…` OpenRouter, `sk-ant-…` Anthropic, `sk-…` OpenAI), picks a model the key can use and tests it. Buttons link to the free Gemini, Groq and OpenRouter key pages.
+- **Continue with ChatGPT.** Uses OpenAI's official *Sign in with ChatGPT* preview for open-source apps (needs ChatGPT Plus or Pro for plan usage). The redirect has to go to `127.0.0.1`, so after signing in the browser shows "can't reach this page": copy that address and paste it into the app. Plain chat only (the preview does not take this app's tools); tools use your other providers. Docs: https://developers.openai.com/siwc
+- **Claude account login is not possible.** Anthropic does not allow third-party apps to use Claude.ai subscriptions (Feb 2026). Use an Anthropic API key.
+
+A saved key never needs a manual Test: chat tests untested providers automatically, and re-checks failed ones after 5 minutes.
+
+## Free API keys (Gemini, Groq…)
+
+Free keys have small per-model limits (Gemini free keys often have **no** quota for Pro models). MAFIA CLAUDE picks Flash-type models by default, and when a model answers "quota exceeded" (HTTP 429) it tries up to two other models of the same key, remembers which model is out of quota, and only then moves to your next provider. **Test** in Settings checks the model chat will really use.
 
 ## Architecture
 

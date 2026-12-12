@@ -6,10 +6,10 @@ import { browsePage, callApi, webSearch } from './web.js';
 import { createFile, listFiles, readFileTool, searchFilesTool } from './files.js';
 import { runJavascript } from './code.js';
 import { rememberTool } from './memory.js';
-import { generateImage, textToSpeech } from './media.js';
+import { generateImage, generateVideo, textToSpeech } from './media.js';
 import { untrusted, type ToolContext, type ToolDef, type ToolResult } from './types.js';
 
-export const BUILTIN_TOOLS: ToolDef<any>[] = [webSearch, browsePage, callApi, runJavascript, listFiles, readFileTool, searchFilesTool, createFile, rememberTool, generateImage, textToSpeech];
+export const BUILTIN_TOOLS: ToolDef<any>[] = [webSearch, browsePage, callApi, runJavascript, listFiles, readFileTool, searchFilesTool, createFile, rememberTool, generateImage, textToSpeech, generateVideo];
 
 /** A tool as resolved for one request (built-in, agent or MCP). */
 export interface ResolvedTool {
@@ -26,7 +26,7 @@ export interface ResolvedTool {
   timeoutMs: number;
 }
 
-export interface ToolStatus { id: string; name: string; category: string; source: string; available: boolean; reason?: string; permission: string; auth: string; description: string }
+export interface ToolStatus { id: string; name: string; category: string; source: string; available: boolean; reason?: string; note?: string; permission: string; auth: string; description: string }
 
 function zodValidate(schema: z.ZodTypeAny) {
   return (args: unknown) => {
@@ -51,7 +51,7 @@ export async function toolStatuses(userId: string): Promise<ToolStatus[]> {
   for (const t of BUILTIN_TOOLS) {
     const a = await t.available({ userId });
     const perm = data.permissions?.[t.id] ?? t.permission;
-    out.push({ id: t.id, name: t.name, category: t.category, source: 'builtin', available: a.ok && perm !== 'off', reason: perm === 'off' ? 'Turned off in Settings' : a.reason, permission: perm, auth: t.auth, description: t.description });
+    out.push({ id: t.id, name: t.name, category: t.category, source: 'builtin', available: a.ok && perm !== 'off', reason: perm === 'off' ? 'Turned off in Settings' : a.reason, note: a.ok ? a.note : undefined, permission: perm, auth: t.auth, description: t.description });
   }
   return out;
 }

@@ -1,3 +1,4 @@
+import { friendlyProviderError } from '../providers/errors.js';
 import { config } from '../config.js';
 import { one, q } from '../db/pool.js';
 import { relevantMemories } from '../lib/memory.js';
@@ -120,7 +121,7 @@ async function buildSystem(userId: string, chat: { project_id: string | null }, 
     `- Before sensitive actions (payments, publishing, sending messages, account changes, deleting things) make sure the user clearly asked for it.`,
   ];
   lines.push('', `Tools you can use now: ${tools.map((t) => t.id).join(', ') || 'none'}.`);
-  const notConnected = [...unavailable, 'Video generation: no video provider is integrated in this version'];
+  const notConnected = [...unavailable, 'Music/sound-effect generation: not integrated in this version'];
   lines.push(`Not connected right now (explain this plainly if the user needs it, and say what to set up in Settings): ${notConnected.join('; ')}.`);
   if (project) {
     lines.push('', `Current project: "${project.name}".`);
@@ -230,7 +231,7 @@ async function loop({ userId, chatId, emit, signal, decision }: RunOpts): Promis
         emit({ type: 'done', status: 'stopped' });
         return;
       }
-      const err = e instanceof NoProviderError ? e.message : `AI provider error: ${e?.message ?? e}`;
+      const err = e instanceof NoProviderError ? e.message : friendlyProviderError(e);
       await updateMessage(msg.id, { text, toolCalls: [], error: err }, 'error', meta);
       emit({ type: 'error', error: err, code: e instanceof NoProviderError ? 'no_provider' : 'provider_error' });
       emit({ type: 'done', status: 'error' });

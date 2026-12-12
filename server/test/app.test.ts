@@ -6,6 +6,7 @@ import { runSandboxedJs } from '../src/tools/code.js';
 import { Client, startApp, textOf } from './helpers.js';
 import { startMockLLM } from './mock-llm.js';
 import { startMcpServer } from './mock-mcp.js';
+import { detectKey } from '../src/routes/providers.js';
 
 let app: Awaited<ReturnType<typeof startApp>>;
 let llm: Awaited<ReturnType<typeof startMockLLM>>;
@@ -45,6 +46,8 @@ describe('auth', () => {
     expect((await alice.get('/auth/me')).body.user).toBeNull();
     expect((await alice.post('/auth/login', { email: 'alice@example.com', password: 'wrong-password!!' })).status).toBe(401);
     expect((await alice.post('/auth/login', { email: 'alice@example.com', password: 'alice-password-123' })).status).toBe(200);
+    // Most routing tests check the user's own priority order; "free models first" is tested on its own below.
+    expect((await alice.put('/settings', { routing: { preferFree: false } })).status).toBe(200);
     expect((await bob.post('/auth/register', { email: 'bob@example.com', password: 'bob-password-1234' })).status).toBe(201);
   });
   it('stores password as scrypt hash and protects routes', async () => {
@@ -87,7 +90,7 @@ describe('providers', () => {
     const tb = await alice.post(`/providers/${bad.id}/test`);
     expect(tb.body.ok).toBe(false);
     expect(tb.body.provider.status).toBe('failed');
-    expect(tb.body.error).toContain('API key rejected');
+    expect(tb.body.error).toContain('rejected the API key');
   });
 
   it('tests OpenAI-style and Gemini wire formats', async () => {
@@ -253,6 +256,110 @@ describe('routing', () => {
     await pool.query("UPDATE providers SET enabled = true WHERE status='working'");
   });
 
+  it('free Gemini key: Test and chat use Flash; Pro out of quota falls back to Flash', async () => {
+    await pool.query("UPDATE providers SET enabled=false WHERE user_id=(SELECT id FROM users WHERE email='alice@example.com')");
+    const g = (await alice.post('/providers', { kind: 'gemini', label: 'Free Gemini', apiKey: 'free-key', baseUrl: `${llm.base}/gemini-quota`, priority: 1 })).body.provider;
+    const t = (await alice.post(`/providers/${g.id}/test`, {})).body;
+    expect(t.ok, JSON.stringify(t)).toBe(true);
+    expect(t.provider.status_detail).toContain('chat uses gemini-2.5-flash');
+    const id = (await alice.post('/chats', {})).body.chat.id;
+    const r = await alice.stream(`/chats/${id}/messages`, { text: 'Hi' });
+    expect(r.events.filter((e) => e.type === 'route').map((e) => e.model)).toEqual(['gemini-2.5-flash']);
+    expect(textOf(r.events)).toContain('MOCK REPLY to: Hi');
+    // Coding prefers Pro; the free key has no Pro quota, so it must switch to Flash inside the same provider.
+    const r2 = await alice.stream(`/chats/${id}/messages`, { text: 'please debug this bug' });
+    expect(r2.events.filter((e) => e.type === 'route').map((e) => e.model)).toEqual(['gemini-2.5-pro', 'gemini-2.5-flash']);
+    expect(r2.events.some((e) => e.type === 'error')).toBe(false);
+    expect(textOf(r2.events)).toContain('MOCK REPLY');
+    // Pro is remembered as out of quota, so the next coding message goes straight to Flash.
+    const r3 = await alice.stream(`/chats/${id}/messages`, { text: 'debug another bug' });
+    expect(r3.events.filter((e) => e.type === 'route').map((e) => e.model)).toEqual(['gemini-2.5-flash']);
+    const row = (await pool.query('SELECT cooldown_until FROM providers WHERE id=$1', [g.id])).rows[0];
+    expect(row.cooldown_until).toBeNull();
+    await pool.query('DELETE FROM providers WHERE id=$1', [g.id]);
+  });
+
+  it('free models first: free-tier provider is tried before a paid one, and the switch turns it off', async () => {
+    await pool.query("UPDATE providers SET enabled = kind IN ('gemini','anthropic') WHERE user_id=(SELECT id FROM users WHERE email='alice@example.com')");
+    await pool.query("UPDATE providers SET priority = CASE WHEN kind='anthropic' THEN 1 ELSE 99 END WHERE user_id=(SELECT id FROM users WHERE email='alice@example.com')");
+    const id = (await alice.post('/chats', {})).body.chat.id;
+    const paidFirst = await alice.stream(`/chats/${id}/messages`, { text: 'Hi paid' });
+    expect(paidFirst.events.find((e) => e.type === 'route').providerKind ?? paidFirst.events.find((e) => e.type === 'route').provider).toMatch(/anthropic|Anthropic/);
+    expect((await alice.put('/settings', { routing: { preferFree: true } })).status).toBe(200);
+    const freeFirst = await alice.stream(`/chats/${id}/messages`, { text: 'Hi free' });
+    expect(freeFirst.events.find((e) => e.type === 'route').model).toBe('gemini-mock-flash');
+    await alice.put('/settings', { routing: { preferFree: false } });
+    await pool.query("UPDATE providers SET enabled = true, priority = 100 WHERE status='working' AND user_id=(SELECT id FROM users WHERE email='alice@example.com')");
+  });
+
+  it('Gemini voice, image and Veo video work end to end through chat (video asks first)', async () => {
+    await pool.query("UPDATE providers SET enabled = (kind='gemini') WHERE user_id=(SELECT id FROM users WHERE email='alice@example.com')");
+    const id = (await alice.post('/chats', {})).body.chat.id;
+    const tts = await alice.stream(`/chats/${id}/messages`, { text: 'speak this please' });
+    const ttsMsg = tts.events.find((e) => e.type === 'message' && e.message.role === 'tool').message;
+    expect(ttsMsg.content.isError, JSON.stringify(ttsMsg.content)).toBeFalsy();
+    const audio = ttsMsg.content.display.files[0];
+    expect(audio.mime).toBe('audio/wav');
+    const wav = await alice.req('GET', `/files/${audio.id}/download`, undefined, { raw: true });
+    const bytes = Buffer.from(await wav.arrayBuffer());
+    expect(bytes.subarray(0, 4).toString()).toBe('RIFF');
+    expect(bytes.readUInt32LE(24)).toBe(24000);
+    expect(bytes.length).toBe(44 + 4800);
+
+    const img = await alice.stream(`/chats/${id}/messages`, { text: 'draw a crown' });
+    const imgMsg = img.events.find((e) => e.type === 'message' && e.message.role === 'tool').message;
+    expect(imgMsg.content.display.files[0].mime).toBe('image/png');
+
+    const vid = await alice.stream(`/chats/${id}/messages`, { text: 'make a video of my logo' });
+    const confirm = vid.events.find((e) => e.type === 'confirm');
+    expect(confirm.toolName ?? confirm.tool).toMatch(/video/i);
+    const done = await alice.stream(`/chats/${id}/decision`, { callId: confirm.callId, approve: true });
+    const vidMsg = done.events.find((e) => e.type === 'message' && e.message.role === 'tool').message;
+    expect(vidMsg.content.isError, JSON.stringify(vidMsg.content)).toBeFalsy();
+    expect(vidMsg.content.display.files[0].mime).toBe('video/mp4');
+    const veoCall = llm.seen.find((s) => s.path.includes(':predictLongRunning'))!;
+    expect(veoCall.body.parameters.aspectRatio).toBe('9:16');
+    await pool.query("UPDATE providers SET enabled = true WHERE status='working'");
+  });
+
+  it('mic speech-to-text works with only a Gemini key', async () => {
+    await pool.query("UPDATE providers SET enabled = (kind='gemini') WHERE user_id=(SELECT id FROM users WHERE email='alice@example.com')");
+    expect((await alice.get('/settings')).body.stt).toBe(true);
+    const { pcmToWav } = await import('../src/tools/media.js');
+    const fd = new FormData();
+    fd.append('audio', new Blob([new Uint8Array(pcmToWav(Buffer.alloc(3200), 16000))], { type: 'audio/wav' }), 'voice.wav');
+    const r = await alice.post('/settings/transcribe', fd);
+    expect(r.body.text).toBe('MOCK TRANSCRIPT (audio/wav, 3244 bytes)');
+    expect((await bob.get('/settings')).body.stt).toBe(false);
+    await pool.query("UPDATE providers SET enabled = true WHERE status='working'");
+  });
+
+  it('has all seven specialist agents', async () => {
+    const { AGENTS } = await import('../src/brain/agents.js');
+    expect(Object.keys(AGENTS).sort()).toEqual(['analysis', 'coding', 'debugging', 'documents', 'planning', 'research', 'web_research']);
+  });
+
+  it('every model out of quota: short friendly error and provider rests', async () => {
+    await pool.query("UPDATE providers SET enabled=false WHERE user_id=(SELECT id FROM users WHERE email='alice@example.com')");
+    const g = (await alice.post('/providers', { kind: 'gemini', label: 'Dead Gemini', apiKey: 'dead-key', baseUrl: `${llm.base}/gemini-dead`, priority: 1 })).body.provider;
+    const t = (await alice.post(`/providers/${g.id}/test`, {})).body;
+    expect(t.ok).toBe(false);
+    expect(t.error).toContain('no quota');
+    expect(t.error).not.toContain('HTTP 429');
+    await pool.query("UPDATE providers SET status='working', models='[{\"id\":\"gemini-2.5-pro\"},{\"id\":\"gemini-2.5-flash\"},{\"id\":\"gemini-2.5-flash-lite\"}]' WHERE id=$1", [g.id]);
+    const id = (await alice.post('/chats', {})).body.chat.id;
+    const r = await alice.stream(`/chats/${id}/messages`, { text: 'Hi' });
+    const err = r.events.find((e) => e.type === 'error');
+    expect(err.error).toContain('Gemini');
+    expect(err.error).toContain('Settings');
+    expect(err.error).not.toContain('HTTP 429');
+    expect(err.error.length).toBeLessThan(260);
+    const row = (await pool.query('SELECT cooldown_until FROM providers WHERE id=$1', [g.id])).rows[0];
+    expect(new Date(row.cooldown_until).getTime()).toBeGreaterThan(Date.now() + 60_000);
+    await pool.query('DELETE FROM providers WHERE id=$1', [g.id]);
+    await pool.query("UPDATE providers SET enabled = true WHERE status='working'");
+  });
+
   it('skips non-chat models when choosing automatically', async () => {
     const { pickModel } = await import('../src/providers/router.js');
     const p: any = { kind: 'openai', task_models: {}, default_model: null, models: [{ id: 'gpt-4o-mini-tts' }, { id: 'text-embedding-3-small' }, { id: 'gpt-4o-mini' }, { id: 'gpt-5' }] };
@@ -267,6 +374,71 @@ describe('routing', () => {
     expect(r.events.find((e) => e.type === 'route').model).toBe('gemini-mock-flash');
     expect(textOf(r.events)).toContain('Tool said: exit code: 0');
     await pool.query("UPDATE providers SET enabled = true WHERE status='working'");
+  });
+});
+
+describe('one-tap setup', () => {
+  let carol: Client;
+  it('a saved key works in chat without pressing Test (auto-test)', async () => {
+    carol = new Client(app.base);
+    expect((await carol.post('/auth/register', { email: 'carol@example.com', password: 'carol-password-123' })).status).toBe(201);
+    const p = (await carol.post('/providers', { kind: 'openai_compatible', label: 'Carol OpenAI', apiKey: 'k', baseUrl: `${llm.base}/openai/v1` })).body.provider;
+    expect(p.status).toBe('not_tested');
+    const chat = (await carol.post('/chats', {})).body.chat;
+    const r = await carol.stream(`/chats/${chat.id}/messages`, { text: 'auto test me' });
+    expect(textOf(r.events)).toBe('MOCK REPLY to: auto test me');
+    expect((await carol.get('/providers')).body.providers[0].status).toBe('working');
+  });
+  it('replacing a key tests it straight away', async () => {
+    const p = (await carol.get('/providers')).body.providers[0];
+    const r = await carol.patch(`/providers/${p.id}`, { apiKey: 'new-key' });
+    expect(r.body.ok).toBe(true);
+    expect(r.body.provider.status).toBe('working');
+  });
+  it('detects the provider from a pasted key', async () => {
+    expect(detectKey('AIzaSyD-abcdefghijklmnopqrstuvwxyz012')?.kind).toBe('gemini');
+    expect(detectKey('sk-ant-api03-xyz')?.kind).toBe('anthropic');
+    expect(detectKey('gsk_abc123')?.kind).toBe('groq');
+    expect(detectKey('sk-or-v1-abc')).toMatchObject({ kind: 'openai_compatible', baseUrl: 'https://openrouter.ai/api/v1' });
+    expect(detectKey('sk-proj-abc')?.kind).toBe('openai');
+    expect(detectKey('hello')).toBeNull();
+    const r = await carol.post('/providers/quick', { apiKey: 'unknown-key-format' });
+    expect(r.status).toBe(400);
+    expect(r.body.error).toContain('Pick the provider');
+  });
+  it('Sign in with ChatGPT: link, pasted callback, token refresh, chat, and plan-limit fallback', async () => {
+    config.chatgptAuthBase = `${llm.base}/chatgpt-auth`;
+    config.chatgptApiBase = `${llm.base}/chatgpt-api`;
+    const s = await carol.post('/providers/chatgpt/start');
+    const u = new URL(s.body.url);
+    expect(u.pathname).toBe('/chatgpt-auth/api/accounts/authorize');
+    for (const k of ['ext_agent_host_id', 'state', 'nonce', 'code_challenge', 'agent_name_hint']) expect(u.searchParams.get(k)).toBeTruthy();
+    expect(u.searchParams.get('client_id')).toBe('dynamic_agent_client');
+    expect(u.searchParams.get('redirect_uri')).toBe('http://127.0.0.1:1455/auth/callback');
+    expect(u.searchParams.get('scope')).toContain('chatgpt.tokens.use.direct');
+    expect(u.searchParams.get('ext_agent_host_id')).toMatch(/^urn:uuid:/);
+    llm.setChatgptNonce(u.searchParams.get('nonce')!);
+    const state = u.searchParams.get('state')!;
+    expect((await carol.post('/providers/chatgpt/finish', { callbackUrl: `http://127.0.0.1:1455/auth/callback?code=good-code&state=wrong` })).status).toBe(400);
+    expect((await bob.post('/providers/chatgpt/finish', { callbackUrl: `http://127.0.0.1:1455/auth/callback?code=good-code&state=${state}&client_id=oaiapp_mock` })).status).toBe(400);
+    // bob's attempt must not consume carol's pending sign-in
+    const f = await carol.post('/providers/chatgpt/finish', { callbackUrl: `http://127.0.0.1:1455/auth/callback?code=good-code&state=${state}&client_id=oaiapp_mock` });
+    expect(f.body.ok).toBe(true);
+    expect(f.body.provider.label).toBe('ChatGPT (plus@example.com)');
+    expect(f.body.provider.keyMask).toBe('signed in');
+    expect(f.body.provider.status_detail).toContain('gpt-mock-sol');
+    const db = (await pool.query("SELECT api_key_enc FROM providers WHERE kind='chatgpt'")).rows[0];
+    expect(db.api_key_enc).not.toContain('cg-');
+    // second sign-in reuses the issued client id
+    expect(new URL((await carol.post('/providers/chatgpt/start')).body.url).searchParams.get('client_id')).toBe('oaiapp_mock');
+
+    const chat = (await carol.post('/chats', {})).body.chat;
+    const r = await carol.stream(`/chats/${chat.id}/messages`, { text: 'hello from chatgpt plan' });
+    expect(r.events.find((e) => e.type === 'route').provider).toBe('ChatGPT (plus@example.com)');
+    expect(textOf(r.events)).toBe('MOCK REPLY to: hello from chatgpt plan');
+    const r2 = await carol.stream(`/chats/${chat.id}/messages`, { text: 'over limit please' });
+    expect(textOf(r2.events)).toBe('MOCK REPLY to: over limit please');
+    expect(r2.events.find((e) => e.type === 'route' && e.provider === 'Carol OpenAI')).toBeTruthy();
   });
 });
 
@@ -374,7 +546,13 @@ describe('security', () => {
   it('tool catalogue shows honest availability', async () => {
     const tools = (await alice.get('/settings/tools')).body.tools;
     expect(tools.find((t: any) => t.id === 'web_search').available).toBe(false);
-    expect(tools.find((t: any) => t.id === 'generate_image').available).toBe(false);
+    // alice has Gemini but no OpenAI: image/video are usable only with billing, so they show as partial, not plain "working".
+    const img = tools.find((t: any) => t.id === 'generate_image');
+    expect(img.available).toBe(true);
+    expect(img.note).toContain('billing');
+    expect(tools.find((t: any) => t.id === 'generate_video').note).toContain('billing');
+    expect(tools.find((t: any) => t.id === 'text_to_speech').note).toBeUndefined();
+    expect((await bob.get('/settings/tools')).body.tools.find((t: any) => t.id === 'generate_image').available).toBe(false);
     expect(tools.find((t: any) => t.id === 'run_javascript').available).toBe(true);
   });
 });

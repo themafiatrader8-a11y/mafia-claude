@@ -5,9 +5,11 @@ import { one, q } from '../db/pool.js';
 import { encryptSecret, maskSecret, decryptSecret } from '../lib/crypto.js';
 import { HttpError, parse } from '../lib/http.js';
 import { audit } from '../lib/audit.js';
-import { adapterFor, PROVIDERS } from '../providers/catalog.js';
-import { connOf, getProvider, listProviders, type ProviderRow } from '../providers/store.js';
-import { NON_CHAT, pickModel } from '../providers/router.js';
+import { PROVIDERS } from '../providers/catalog.js';
+import { getProvider, listProviders, type ProviderRow } from '../providers/store.js';
+import { pickModel } from '../providers/router.js';
+import { testProvider } from '../providers/tester.js';
+import { CHATGPT_REDIRECT, finishSignIn, parseCreds, startSignIn } from '../providers/chatgpt.js';
 import { assertPublicUrl } from '../lib/netguard.js';
 import type { ProviderKind } from '../providers/types.js';
 import { config } from '../config.js';
@@ -19,7 +21,7 @@ const TASKS = ['general', 'coding', 'research', 'analysis', 'vision', 'quick'] a
 function view(p: ProviderRow) {
   const { api_key_enc, user_id: _u, ...rest } = p;
   let keyMask: string | null = null;
-  try { keyMask = maskSecret(decryptSecret(api_key_enc)); } catch { keyMask = 'unreadable'; }
+  try { keyMask = p.kind === 'chatgpt' ? (api_key_enc ? 'signed in' : null) : maskSecret(decryptSecret(api_key_enc)); } catch { keyMask = 'unreadable'; }
   return { ...rest, keyMask, hasKey: !!api_key_enc, effectiveModels: Object.fromEntries(TASKS.map((t) => [t, pickModel(p, t)])) };
 }
 
@@ -85,6 +87,8 @@ providersRouter.patch('/:id', async (req, res) => {
     [p.id, b.label ?? null, b.apiKey ? encryptSecret(b.apiKey) : null, b.baseUrl ?? null, b.priority ?? null, b.enabled ?? null,
       b.defaultModel !== undefined, b.defaultModel ?? null, b.taskModels ? JSON.stringify(b.taskModels) : null, resetStatus]);
   await audit(req.user!.id, 'provider.update', { provider: p.id, fields: Object.keys(b).filter((k) => k !== 'apiKey').concat(b.apiKey ? ['apiKey'] : []) }, req.ip);
+  // A new key or address is tested straight away, so chat can use it without another tap.
+  if (resetStatus && u!.enabled) { const r = await testProvider(u!); return void res.json({ provider: view(r.provider), ok: r.ok, error: r.error }); }
   res.json({ provider: view(u!) });
 });
 
@@ -96,37 +100,73 @@ providersRouter.delete('/:id', async (req, res) => {
   res.json({ ok: true });
 });
 
-/**
- * Connection test: lists models, then sends a tiny real chat request ("reply OK").
- * A provider is only marked Working when both succeed.
- */
+/** Connection test (see providers/tester.ts). */
 providersRouter.post('/:id/test', async (req, res) => {
   const p = await getProvider(req.user!.id, req.params.id);
   if (!p) throw new HttpError(404, 'Provider not found');
-  const conn = connOf(p);
-  const adapter = adapterFor(p.kind);
-  const signal = AbortSignal.timeout(30_000);
-  const started = Date.now();
-  try {
-    const models = await adapter.listModels(conn, signal);
-    if (!models.length) throw new Error('No models available on this account/server');
-    const withModels = { ...p, models };
-    const model = pickModel(withModels as ProviderRow, 'quick') ?? (models.find((m) => !NON_CHAT.test(m.id)) ?? models[0]).id;
-    let reply = '';
-    for await (const ev of adapter.stream(conn, { model, system: 'Connection test.', messages: [{ role: 'user', parts: [{ type: 'text', text: 'Reply with the single word OK.' }] }], tools: [], maxTokens: 64, signal })) {
-      if (ev.type === 'text') reply += ev.delta;
-    }
-    const detail = `OK · ${models.length} models · test reply from ${model} in ${Date.now() - started} ms`;
-    const u = await one<ProviderRow>(`UPDATE providers SET status='working', status_detail=$2, models=$3, last_tested_at=now(), cooldown_until=NULL WHERE id=$1 RETURNING *`,
-      [p.id, detail, JSON.stringify(models.slice(0, 300))]);
-    await audit(req.user!.id, 'provider.test', { provider: p.id, ok: true }, req.ip);
-    res.json({ ok: true, reply: reply.slice(0, 200), provider: view(u!) });
-  } catch (e: any) {
-    const msg = String(e?.name === 'TimeoutError' ? 'Timed out after 30 s' : e?.cause?.code ? `${e.message} (${e.cause.code})` : e?.message ?? e).slice(0, 400);
-    const u = await one<ProviderRow>(`UPDATE providers SET status='failed', status_detail=$2, last_tested_at=now() WHERE id=$1 RETURNING *`, [p.id, msg]);
-    await audit(req.user!.id, 'provider.test', { provider: p.id, ok: false }, req.ip);
-    res.json({ ok: false, error: msg, provider: view(u!) });
+  const r = await testProvider(p);
+  await audit(req.user!.id, 'provider.test', { provider: p.id, ok: r.ok }, req.ip);
+  res.json(r.ok ? { ok: true, reply: r.reply, provider: view(r.provider) } : { ok: false, error: r.error, provider: view(r.provider) });
+});
+
+/** Guesses the provider from the shape of a pasted key. */
+export function detectKey(key: string): { kind: ProviderKind; baseUrl?: string; label?: string } | null {
+  const k = key.trim();
+  if (/^AIza[\w-]{20,}$/.test(k)) return { kind: 'gemini' };
+  if (/^sk-ant-/.test(k)) return { kind: 'anthropic' };
+  if (/^gsk_/.test(k)) return { kind: 'groq' };
+  if (/^sk-or-/.test(k)) return { kind: 'openai_compatible', baseUrl: 'https://openrouter.ai/api/v1', label: 'OpenRouter' };
+  if (/^sk-/.test(k)) return { kind: 'openai' };
+  return null;
+}
+
+/** One-step setup: paste any key, the provider is detected, saved and tested. A key that is already saved is re-tested instead. */
+providersRouter.post('/quick', async (req, res) => {
+  const { apiKey } = parse(z.object({ apiKey: z.string().trim().min(8).max(500) }), req.body);
+  const d = detectKey(apiKey);
+  if (!d) throw new HttpError(400, 'Could not tell which service this key is for. Pick the provider below and paste it there.');
+  const rows = await listProviders(req.user!.id);
+  let p = rows.find((r) => r.kind === d.kind && (r.base_url ?? '') === (d.baseUrl ?? '') && decryptSafe(r.api_key_enc) === apiKey);
+  if (!p) {
+    if (rows.length >= 20) throw new HttpError(400, 'Too many providers');
+    // Newest quick-setup key goes first, so the key the person just added is the one chat uses.
+    const top = Math.min(...rows.map((r) => r.priority), 1000);
+    p = (await one<ProviderRow>(`INSERT INTO providers(user_id, kind, label, base_url, api_key_enc, priority) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+      [req.user!.id, d.kind, d.label ?? PROVIDERS[d.kind].name, d.baseUrl ?? null, encryptSecret(apiKey), Math.max(1, top - 1)]))!;
+    await audit(req.user!.id, 'provider.add', { provider: p.id, kind: d.kind, quick: true }, req.ip);
   }
+  const r = await testProvider(p);
+  await audit(req.user!.id, 'provider.test', { provider: p.id, ok: r.ok }, req.ip);
+  res.json({ ok: r.ok, error: r.error, detected: PROVIDERS[d.kind].name, provider: view(r.provider) });
+});
+
+function decryptSafe(enc: string | null): string | null { try { return decryptSecret(enc); } catch { return null; } }
+
+/** Step 1 of Sign in with ChatGPT: returns OpenAI's sign-in link. */
+providersRouter.post('/chatgpt/start', async (req, res) => {
+  const existing = (await listProviders(req.user!.id)).find((r) => r.kind === 'chatgpt');
+  let clientId: string | undefined;
+  if (existing) { try { clientId = parseCreds(decryptSecret(existing.api_key_enc)).clientId; } catch { /* sign in fresh */ } }
+  const { url } = startSignIn(req.user!.id, clientId);
+  res.json({ url, redirect: CHATGPT_REDIRECT });
+});
+
+/** Step 2: the pasted callback address is exchanged for tokens, saved encrypted, and tested. */
+providersRouter.post('/chatgpt/finish', async (req, res) => {
+  const { callbackUrl } = parse(z.object({ callbackUrl: z.string().trim().min(10).max(4000) }), req.body);
+  let creds;
+  try { creds = await finishSignIn(req.user!.id, callbackUrl); } catch (e: any) { throw new HttpError(400, e?.message ?? String(e)); }
+  const rows = await listProviders(req.user!.id);
+  const existing = rows.find((r) => r.kind === 'chatgpt');
+  const label = creds.email ? `ChatGPT (${creds.email})` : 'ChatGPT account';
+  const enc = encryptSecret(JSON.stringify(creds));
+  const p = existing
+    ? (await one<ProviderRow>(`UPDATE providers SET api_key_enc=$2, label=$3, status='not_tested', enabled=true, cooldown_until=NULL WHERE id=$1 RETURNING *`, [existing.id, enc, label]))!
+    : (await one<ProviderRow>(`INSERT INTO providers(user_id, kind, label, api_key_enc, priority) VALUES ($1,'chatgpt',$2,$3,$4) RETURNING *`,
+        [req.user!.id, label, enc, Math.max(1, Math.min(...rows.map((r) => r.priority), 1000) - 1)]))!;
+  await audit(req.user!.id, 'provider.signin', { provider: p.id, kind: 'chatgpt' }, req.ip);
+  const r = await testProvider(p);
+  res.json({ ok: r.ok, error: r.error, provider: view(r.provider) });
 });
 
 /** Real usage numbers from this server's own records (no estimates). */
