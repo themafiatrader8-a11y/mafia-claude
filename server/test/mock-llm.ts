@@ -30,6 +30,7 @@ function decide(system: string, lastUser: string, lastToolResult: string | null,
   if (t.includes('speak this')) return { tool: { name: 'text_to_speech', args: { text: 'Namaste bhai', voice: 'Puck' } } };
   if (t.includes('draw a crown')) return { tool: { name: 'generate_image', args: { prompt: 'a golden crown on purple' } } };
   if (t.includes('make a video')) return { tool: { name: 'generate_video', args: { prompt: 'a golden crown spinning', aspect_ratio: '9:16' } } };
+  if (t.includes('html page')) return { text: 'Here is your page:\n\n```html\n<!doctype html><h1 id="t">Hello MAFIA</h1><script>document.getElementById("t").textContent += " (script ran)"; try { document.cookie; parent.document.title; document.body.dataset.leak = "yes"; } catch (e) { document.body.dataset.leak = "blocked"; }</script>\n```\n' };
   if (t.includes('empty reply')) return { text: '' };
   if (t.includes('slow')) return { text: 'slow-chunk ', chunks: 40, delayMs: 100 };
   const flags = [system.includes('PROJECT-SECRET-WORD') ? 'project-instructions-seen' : '', system.includes('User likes purple') ? 'memory-seen' : ''].filter(Boolean).join(',');

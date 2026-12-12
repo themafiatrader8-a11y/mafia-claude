@@ -31,7 +31,8 @@ export function Composer({ busy, onSend, onStop, projectId, autoFocus }: {
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey && !(e.nativeEvent as any).isComposing && window.matchMedia('(pointer: fine)').matches) { e.preventDefault(); send(); }
   };
-  const upload = async (files: FileList | null) => {
+  const [drag, setDrag] = useState(false);
+  const upload = async (files: FileList | File[] | null) => {
     if (!files?.length) return;
     setUploading(true); setErr('');
     try {
@@ -82,19 +83,27 @@ export function Composer({ busy, onSend, onStop, projectId, autoFocus }: {
   return (
     <div className="composer-wrap">
       {err && <div className="composer-err">{err}<button className="icon-btn tiny" onClick={() => setErr('')}><IconX width={14} /></button></div>}
-      <div className={`composer glass ${busy ? 'busy' : ''}`}>
+      <div className={`composer glass ${busy ? 'busy' : ''} ${drag ? 'drag' : ''}`}
+        onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDrag(true); } }}
+        onDragLeave={() => setDrag(false)}
+        onDrop={(e) => { if (e.dataTransfer.files.length) { e.preventDefault(); setDrag(false); upload(e.dataTransfer.files); } }}>
         {atts.length > 0 && (
           <div className="att-row">
             {atts.map((a) => (
               <span key={a.id} className="chip" title={a.parse_status}>
-                <IconFile width={14} /> {a.name}
+                {a.mime?.startsWith('image/') && !a.mime.includes('svg') ? <img className="att-thumb" src={`/api/files/${a.id}/download?inline=1`} alt="" /> : <IconFile width={14} />} {a.name}
                 <button aria-label={`Remove ${a.name}`} onClick={() => setAtts(atts.filter((x) => x.id !== a.id))}><IconX width={12} /></button>
               </span>
             ))}
           </div>
         )}
         <textarea ref={ta} rows={1} value={text} autoFocus={autoFocus} placeholder={rec === 'listening' ? 'Listening… tap the mic to finish' : 'Ask anything to MAFIA CLAUDE…'}
-          onChange={(e) => setText(e.target.value)} onKeyDown={onKey} aria-label="Message" />
+          onChange={(e) => setText(e.target.value)} onKeyDown={onKey} aria-label="Message"
+          onPaste={(e) => {
+            // Pasted screenshots/images (and copied files) are attached, like in Claude.
+            const files = Array.from(e.clipboardData.files);
+            if (files.length) { e.preventDefault(); upload(files.map((f, i) => (f.name && f.name !== 'image.png' ? f : new File([f], `pasted-${Date.now()}-${i}.${(f.type.split('/')[1] || 'png').replace('jpeg', 'jpg')}`, { type: f.type })))); }
+          }} />
         <div className="composer-bar">
           <input ref={fileIn} type="file" multiple hidden onChange={(e) => upload(e.target.files)} />
           <button className="round-btn" aria-label="Attach files" title="Attach files" onClick={() => fileIn.current?.click()} disabled={uploading}>

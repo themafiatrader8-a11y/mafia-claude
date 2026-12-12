@@ -4,6 +4,7 @@ import { go } from '../router';
 import { Composer, type Attachment } from './Composer';
 import { Crown, Horizon, Wordmark } from './Brand';
 import { Markdown } from './Markdown';
+import { openPreview, PreviewPanel } from './Preview';
 import { IconCheck, IconCopy, IconEdit, IconFile, IconRefresh, IconTool, IconX } from './Icons';
 
 /** A send started on the welcome screen, picked up after the new chat's view mounts. */
@@ -19,6 +20,7 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [error, setError] = useState<{ text: string; code?: string; retry?: () => void } | null>(null);
   const [reconnecting, setReconnecting] = useState(false);
+  const [atBottom, setAtBottom] = useState(true);
   const seen = useRef(0);
   const [route, setRoute] = useState<Record<string, string>>({});
   const [loaded, setLoaded] = useState(!chatId);
@@ -181,9 +183,13 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
           </div>
         </div>
       ) : (
-        <div className="thread" ref={scroller} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }}>
+        <div className="thread" ref={scroller} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; if (stick.current !== atBottom) setAtBottom(stick.current); }}>
           <div className="thread-inner">
-            {projectName && <div className="project-pill">Project: {projectName}</div>}
+            <div className="thread-tools">
+              {projectName && <div className="project-pill">Project: {projectName}</div>}
+              <span className="spacer" />
+              {visible.length > 0 && !busy && <button className="btn ghost small" title="Download this chat as Markdown" onClick={() => exportChat(msgs)}>Export</button>}
+            </div>
             {visible.map((m) => m.role === 'user' ? (
               <div key={m.id} className="msg user">
                 {editing?.id === m.id ? (
@@ -230,9 +236,33 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
           </div>
         </div>
       )}
+      {!empty && !atBottom && (
+        <button className="to-bottom" aria-label="Scroll to latest" onClick={() => { stick.current = true; setAtBottom(true); endRef.current?.scrollIntoView({ block: 'end', behavior: 'smooth' }); }}>↓</button>
+      )}
+      <PreviewPanel />
       <Composer busy={busy} onSend={send} onStop={stop} projectId={projectId} autoFocus={!chatId} />
     </div>
   );
+}
+
+/** Downloads the chat as a Markdown file (text, files and tool steps), like Claude's export. */
+function exportChat(msgs: Msg[]) {
+  const out: string[] = [];
+  for (const m of msgs) {
+    if (m.role === 'user') {
+      out.push(`## You\n\n${m.content.text ?? ''}`);
+      for (const a of m.content.attachments ?? []) out.push(`- Attachment: ${a.name}`);
+    } else if (m.role === 'assistant') {
+      const parts = [`## MAFIA CLAUDE${m.meta?.model ? ` (${m.meta.model})` : ''}`];
+      if (m.content.text) parts.push(m.content.text);
+      for (const c of m.content.toolCalls ?? []) parts.push(`> Tool: ${c.name}`);
+      if (m.status === 'error' && m.content.error) parts.push(`> Error: ${m.content.error}`);
+      out.push(parts.join('\n\n'));
+    }
+  }
+  const blob = new Blob([`# MAFIA CLAUDE chat\n\n${out.join('\n\n---\n\n')}\n`], { type: 'text/markdown' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `mafia-claude-chat-${new Date().toISOString().slice(0, 10)}.md`;
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
 
 function whenVisible(): Promise<void> {
@@ -247,7 +277,16 @@ function FileChip({ f }: { f: { id: string; name: string; mime: string } }) {
   if (f.mime?.startsWith('image/') && !f.mime.includes('svg')) return <a href={url} target="_blank" rel="noopener"><img className="att-img" src={`${url}?inline=1`} alt={f.name} /></a>;
   if (f.mime?.startsWith('video/')) return <div className="att-video"><video controls playsInline preload="metadata" src={`${url}?inline=1`} /><a href={url}>{f.name}</a></div>;
   if (f.mime?.startsWith('audio/')) return <div className="att-audio"><audio controls src={`${url}?inline=1`} /><a href={url}>{f.name}</a></div>;
-  return <a className="chip file" href={url}><IconFile width={14} /> {f.name}</a>;
+  const prev = /html|svg/.test(f.mime ?? '') || /\.(html?|svg)$/i.test(f.name);
+  return (
+    <span className="file-wrap">
+      <a className="chip file" href={url}><IconFile width={14} /> {f.name}</a>
+      {prev && <button className="btn ghost small" onClick={async () => {
+        const r = await fetch(`${url}?inline=1`, { credentials: 'same-origin' });
+        if (r.ok) openPreview({ code: await r.text(), lang: /svg/.test(f.mime ?? '') || /\.svg$/i.test(f.name) ? 'svg' : 'html' });
+      }}>▶ Preview</button>}
+    </span>
+  );
 }
 
 function AssistantMsg({ m, results, live, route, isLast, busy, onRegenerate }: {

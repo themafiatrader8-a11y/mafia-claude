@@ -186,6 +186,16 @@ describe('reliability', () => {
     expect(msgs[1].status).toBe('error');
     expect(msgs[1].content.error).toMatch(/Retry/);
   });
+  it('serves the preview sandbox frame with an isolated, scriptable CSP', async () => {
+    const res = await fetch(app.base.replace(/\/api$/, '') + '/sandbox.html');
+    expect(res.status).toBe(200);
+    const csp = res.headers.get('content-security-policy')!;
+    expect(csp).toMatch(/sandbox allow-scripts/);
+    expect(csp).not.toMatch(/allow-same-origin/);
+    expect(csp).toMatch(/frame-ancestors 'self'/);
+    expect(res.headers.get('x-frame-options')).toBeNull();
+    expect(await res.text()).toContain('mc-render');
+  });
   it('a reply left "typing" by a crash or restart is marked failed with a Retry hint', async () => {
     const id = (await alice.post('/chats', {})).body.chat.id;
     const uid = (await pool.query('SELECT user_id FROM chats WHERE id=$1', [id])).rows[0].user_id;

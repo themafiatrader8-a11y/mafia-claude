@@ -3,6 +3,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
 import { IconCheck, IconCopy } from './Icons';
+import { openPreview, PREVIEWABLE } from './Preview';
 
 function textOf(node: ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') return String(node);
@@ -18,6 +19,8 @@ function Pre({ children }: { children?: ReactNode }) {
   return (
     <div className="codeblock">
       <div className="code-head"><span>{lang}</span>
+        <span className="spacer" />
+        {PREVIEWABLE.has(lang.toLowerCase()) && <button onClick={() => openPreview({ code: textOf(child?.props?.children), lang: lang.toLowerCase() })}>▶ Preview</button>}
         <button onClick={() => { navigator.clipboard.writeText(textOf(child?.props?.children)); setCopied(true); setTimeout(() => setCopied(false), 1200); }}>
           {copied ? <><IconCheck width={14} /> Copied</> : <><IconCopy width={14} /> Copy</>}
         </button>
