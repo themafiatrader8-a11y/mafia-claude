@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { api, type User } from '../api';
 import { go } from '../router';
 import { IconTrash } from './Icons';
+import { ConnectorCatalog, ToolTotals } from './ConnectorCatalog';
 
 const TABS: [string, string][] = [
   ['providers', 'AI Providers'], ['search', 'Web search'], ['connectors', 'Connectors (MCP)'], ['tools', 'Tools & permissions'],
@@ -261,8 +262,10 @@ function Connectors() {
   return (
     <div className="settings-body">
       <p className="muted">Connect MCP servers (remote, over HTTP) to give the assistant more tools: GitHub, Notion, databases, your own APIs… Their tools are discovered automatically and the assistant uses them when they fit the task. "Smart" asks for approval before any tool that is not read-only.</p>
+      {data.totals && <ToolTotals t={data.totals} />}
+      <ConnectorCatalog onAdded={() => load()} />
       <section className="panel glass">
-        <h3>Add MCP server</h3>
+        <h3>Add your own MCP server (by URL)</h3>
         <div className="form-grid">
           <label>Name<input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Company docs" /></label>
           <label>Server URL<input value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} placeholder="https://example.com/mcp" /></label>

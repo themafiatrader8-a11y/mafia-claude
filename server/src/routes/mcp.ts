@@ -6,6 +6,8 @@ import { HttpError, parse } from '../lib/http.js';
 import { audit } from '../lib/audit.js';
 import { assertPublicUrl } from '../lib/netguard.js';
 import { disconnect, listServers, MCP_CATEGORIES, testServer, type McpServerRow } from '../mcp/manager.js';
+import { buildConnection, getCatalogEntry, searchCatalog } from '../mcp/catalog.js';
+import { BUILTIN_TOOLS } from '../tools/registry.js';
 
 export const mcpRouter = Router();
 const Uuid = z.string().uuid();
@@ -21,7 +23,61 @@ async function own(userId: string, id: string) {
   return s;
 }
 
-mcpRouter.get('/', async (req, res) => { res.json({ categories: MCP_CATEGORIES, servers: (await listServers(req.user!.id)).map(view) }); });
+/** Real counts only: tools the assistant can actually see right now. */
+function totals(servers: McpServerRow[]) {
+  const live = servers.filter((s) => s.enabled && s.status === 'working');
+  const mcpTools = live.reduce((n, s) => n + s.tools.length, 0);
+  return { builtinTools: BUILTIN_TOOLS.length, connectedServers: live.length, addedServers: servers.length, mcpTools, totalTools: BUILTIN_TOOLS.length + mcpTools };
+}
+
+mcpRouter.get('/', async (req, res) => {
+  const servers = await listServers(req.user!.id);
+  res.json({ categories: MCP_CATEGORIES, servers: servers.map(view), totals: totals(servers) });
+});
+
+// ---------- Catalog (official MCP Registry) ----------
+const CatalogQuery = z.object({
+  q: z.string().max(100).optional(),
+  cursor: z.string().max(300).optional(),
+  filter: z.enum(['all', 'nokey', 'key']).default('all'),
+});
+
+mcpRouter.get('/catalog', async (req, res) => {
+  const b = parse(CatalogQuery, req.query);
+  try {
+    const page = await searchCatalog({ q: b.q, cursor: b.cursor, filter: b.filter });
+    const mine = await listServers(req.user!.id);
+    const added = new Map(mine.filter((s) => s.registry_name).map((s) => [s.registry_name!, s.id]));
+    res.json({ ...page, entries: page.entries.map((e) => ({ ...e, addedId: added.get(e.id) ?? null })) });
+  } catch (e: any) {
+    throw new HttpError(502, `Could not reach the MCP Registry right now (${String(e?.message ?? e).slice(0, 120)}). Try again in a minute.`);
+  }
+});
+
+const CatalogAdd = z.object({
+  id: z.string().trim().min(3).max(200),
+  values: z.record(z.string().max(200), z.string().max(2000)).default({}),
+  permission: z.enum(['auto', 'confirm', 'smart']).default('smart'),
+});
+
+mcpRouter.post('/catalog/add', async (req, res) => {
+  const b = parse(CatalogAdd, req.body);
+  let entry;
+  try { entry = await getCatalogEntry(b.id); } catch { throw new HttpError(502, 'Could not reach the MCP Registry right now. Try again in a minute.'); }
+  if (!entry) throw new HttpError(404, 'This server is not in the MCP Registry (or has no online endpoint)');
+  let conn;
+  try { conn = buildConnection(entry, b.values); } catch (e: any) { throw new HttpError(400, e.message); }
+  try { await assertPublicUrl(conn.url); } catch (e: any) { throw new HttpError(400, e.message); }
+  const existing = await one<McpServerRow>('SELECT * FROM mcp_servers WHERE user_id=$1 AND registry_name=$2', [req.user!.id, entry.id]);
+  const enc = Object.keys(conn.headers).length ? encryptSecret(JSON.stringify(conn.headers)) : null;
+  const s = existing
+    ? await one<McpServerRow>(`UPDATE mcp_servers SET url=$2, headers_enc=$3, enabled=true WHERE id=$1 RETURNING *`, [existing.id, conn.url, enc])
+    : await one<McpServerRow>(`INSERT INTO mcp_servers(user_id, name, url, category, headers_enc, permission, registry_name) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+      [req.user!.id, entry.title.slice(0, 60), conn.url, entry.category, enc, b.permission, entry.id]);
+  await audit(req.user!.id, 'mcp.add', { server: s!.id, url: conn.url, registry: entry.id }, req.ip);
+  const tested = await testServer(s!);
+  res.status(existing ? 200 : 201).json({ server: view(tested), totals: totals(await listServers(req.user!.id)) });
+});
 
 const Headers = z.record(z.string().regex(/^[A-Za-z0-9-]{1,60}$/), z.string().max(2000)).optional();
 const Create = z.object({
