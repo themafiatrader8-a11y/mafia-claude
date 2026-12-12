@@ -60,6 +60,6 @@ Date: 2026-12-12 · Audited: `main` at `6ba9fe1` (PRs 1–7 merged) plus open PR
 
 | PR | Phases | Content |
 |---|---|---|
-| **PR 9** (this) | 1, 2, 3, 4, 8 (backend core) | Audit report, budget pre-check + paid media in budget + ledger, image double-spend fix, tasks with checkpoints/auto-resume/retry queue, `update_plan` checklist, context-window trimming, vision check, tests |
-| PR 10 | 5, 6, 7 | Browse Connectors marketplace on top of merged PR 8, exact status labels, health checks, JSON-schema validation of connector tool input |
+| **PR 9** (merged) | 1, 2, 3, 4, 8 (backend core) | Audit report, budget pre-check + paid media in budget + ledger, image double-spend fix, tasks with checkpoints/auto-resume/retry queue, `update_plan` checklist, context-window trimming, vision check, tests |
+| **PR 10** | 5, 6, 7 | Browse Connectors (search, categories, All/Connected/Available/Needs attention/Not possible, details with the 3 stages, connect/disconnect, permissions, section-13 labels), 5 more verified connectors (GitHub, Airtable, Railway, Taskaid, vidIQ), 14 more honest UNAVAILABLE entries, 6-hourly health re-tests, JSON-schema validation of connector input, brain told which connectors work / can be connected |
 | PR 11 | 9, 10 | Security pass (audit coverage, injection tests, upload checks), Android/desktop UI check, deploy after tests |

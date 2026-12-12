@@ -7,6 +7,9 @@ import { isRunning } from '../src/brain/orchestrator.js';
 import type { NormMessage } from '../src/providers/types.js';
 import { Client, startApp, textOf } from './helpers.js';
 import { startMockLLM } from './mock-llm.js';
+import { startMcpServer } from './mock-mcp.js';
+import { healthCheckDue } from '../src/mcp/marketplace.js';
+import { resolveTools } from '../src/tools/registry.js';
 
 let app: Awaited<ReturnType<typeof startApp>>;
 let llm: Awaited<ReturnType<typeof startMockLLM>>;
@@ -171,5 +174,71 @@ describe('long-running tasks', () => {
     const id = (await u.post('/chats', {})).body.chat.id;
     expect((await other.get(`/chats/${id}/task`)).status).toBe(404);
     expect((await other.post(`/chats/${id}/task/cancel`, {})).status).toBe(404);
+  });
+});
+
+describe('browse connectors marketplace', () => {
+  it('lists every directory connector honestly before anything is connected', async () => {
+    const m = (await u.get('/mcp/marketplace')).body;
+    expect(m.redirectUrl).toMatch(/\/api\/mcp\/oauth\/callback$/);
+    const notion = m.entries.find((e: any) => e.key === 'notion');
+    expect(notion).toMatchObject({ status: 'AVAILABLE', labels: ['AVAILABLE', 'NOT CONNECTED', 'FREE TIER'], stages: { inCatalog: true, accountConnected: false, working: false } });
+    expect(m.entries.find((e: any) => e.key === 'elevenlabs').labels).toContain('PAID PLAN REQUIRED');
+    expect(m.entries.find((e: any) => e.key === 'github').auth).toBe('key');
+    const na = m.entries.filter((e: any) => e.status === 'UNAVAILABLE').map((e: any) => e.name);
+    expect(na).toEqual(expect.arrayContaining(['Slack', 'ClickUp', 'Salesforce', 'AllTrails']));
+    expect(m.counts.connected).toBe(0);
+    expect(m.counts.available).toBe(m.entries.filter((e: any) => e.source === 'directory').length);
+    expect(m.categories).toContain('productivity');
+  });
+
+  it('shows CONNECTED only after a real test passes, TEST FAILED when it breaks, and health checks catch it', async () => {
+    const srv = await startMcpServer('tok-1');
+    const bad = (await u.post('/mcp', { name: 'Broken', url: srv.url, category: 'productivity', bearerToken: 'wrong' })).body.server;
+    const good = (await u.post('/mcp', { name: 'My tools', url: srv.url, category: 'productivity', bearerToken: 'tok-1' })).body.server;
+    let m = (await u.get('/mcp/marketplace')).body;
+    const g = m.entries.find((e: any) => e.serverId === good.id);
+    expect(g).toMatchObject({ source: 'custom', status: 'CONNECTED', stages: { accountConnected: true, working: true } });
+    expect(g.tools.map((t: any) => t.name).sort()).toEqual(['delete_item', 'echo_upper']);
+    expect(['TEST FAILED', 'AUTHENTICATION REQUIRED']).toContain(m.entries.find((e: any) => e.serverId === bad.id).status);
+    expect(m.counts.connected).toBe(1);
+    // Schema validation of connector input before anything is sent.
+    const echo = (await resolveTools(userId)).tools.find((t) => t.id.endsWith('echo_upper'))!;
+    expect(echo.validate({ text: 'hi' }).ok).toBe(true);
+    const v = echo.validate({ text: 5 });
+    expect(v.ok).toBe(false);
+    expect((v as any).error).toMatch(/string/);
+    // The brain is told which connectors work and which can be connected.
+    const pr = await addProvider('Good', 'openai', 'mock-gpt');
+    llm.seen.length = 0;
+    const cid = (await u.post('/chats', {})).body.chat.id;
+    await u.stream(`/chats/${cid}/messages`, { text: 'hello connectors' });
+    const sys = JSON.stringify(llm.seen.find((x) => x.path.includes('/chat/completions'))!.body.messages[0]);
+    expect(sys).toMatch(/working now: My tools/);
+    expect(sys).toMatch(/Can be connected in Settings → Connectors.*Notion/);
+    expect(sys).toMatch(/Not possible \(no public server\):.*Slack/);
+    await u.del(`/providers/${pr.id}`);
+    // The server goes away: the periodic health check flips it to TEST FAILED.
+    await srv.close();
+    await pool.query(`UPDATE mcp_servers SET last_tested_at = now() - interval '7 hours' WHERE id=$1`, [good.id]);
+    expect(await healthCheckDue()).toBeGreaterThanOrEqual(1);
+    m = (await u.get('/mcp/marketplace')).body;
+    expect(m.entries.find((e: any) => e.serverId === good.id).status).toBe('TEST FAILED');
+    expect(m.counts.connected).toBe(0);
+    await u.del(`/mcp/${good.id}`); await u.del(`/mcp/${bad.id}`);
+  });
+
+  it('marks an added directory connector AUTHENTICATION REQUIRED until signed in, and keeps users apart', async () => {
+    const r = await u.post('/mcp/popular/add', { key: 'notion' });
+    expect([200, 400]).toContain(r.status); // sign-in may not start in the sandbox (no internet); the row stays honest either way
+    const m = (await u.get('/mcp/marketplace')).body;
+    const n = m.entries.find((e: any) => e.key === 'notion');
+    if (n.serverId) expect(n.status).toBe('AUTHENTICATION REQUIRED');
+    expect(n.stages.working).toBe(false);
+    const other = new Client(app.base);
+    await other.post('/auth/register', { email: 'ultra-mk@example.com', password: 'other-password-1' });
+    const om = (await other.get('/mcp/marketplace')).body;
+    expect(om.entries.find((e: any) => e.key === 'notion').serverId).toBeNull();
+    expect(om.entries.some((e: any) => e.source === 'custom')).toBe(false);
   });
 });

@@ -3,10 +3,11 @@ import { api, type User } from '../api';
 import { go } from '../router';
 import { IconTrash } from './Icons';
 import { ConnectorCatalog, ToolTotals } from './ConnectorCatalog';
-import { openSignIn, PopularConnectors } from './PopularConnectors';
+import { openSignIn } from './PopularConnectors';
+import { BrowseConnectors } from './BrowseConnectors';
 
 const TABS: [string, string][] = [
-  ['providers', 'AI Providers'], ['free', 'Free tools'], ['search', 'Web search'], ['connectors', 'Connectors (MCP)'], ['tools', 'Tools & permissions'],
+  ['providers', 'AI Providers'], ['free', 'Free tools'], ['search', 'Web search'], ['connectors', 'Connectors'], ['tools', 'Tools & permissions'],
   ['memory', 'Memory'], ['usage', 'Usage'], ['account', 'Account & security'],
 ];
 
@@ -415,8 +416,9 @@ function Connectors() {
     <div className="settings-body">
       <p className="muted">Connect MCP servers (remote, over HTTP) to give the assistant more tools: Notion, Canva, Jira, Gmail, databases, your own APIs… Their tools are discovered automatically and the assistant uses them when they fit the task. "Smart" asks for approval before any tool that is not read-only.</p>
       {data.totals && <ToolTotals t={data.totals} />}
-      {data.servers.length > 0 && <h3>Your connectors</h3>}
       {err && <div className="form-err">{err}</div>}
+      <BrowseConnectors key={data.servers.map((s: any) => `${s.id}:${s.status}:${s.enabled}`).join(',')} onChange={() => load()} />
+      {data.servers.length > 0 && <details className="manage-all"><summary className="small">Manage added connectors ({data.servers.length}): turn on/off, test, sign in</summary>
       {data.servers.map((s: any) => (
         <section key={s.id} className="panel glass">
           <div className="row-between">
@@ -435,7 +437,7 @@ function Connectors() {
           {s.tools.length > 0 && <details><summary className="small">{s.tools.length} tools</summary><ul className="tool-list">{s.tools.map((t: any) => <li key={t.name}><b>{t.name}</b>{t.readOnly ? ' · read-only' : ''} — <span className="muted">{t.description}</span></li>)}</ul></details>}
         </section>
       ))}
-      <PopularConnectors onChange={() => load()} />
+      </details>}
       <ConnectorCatalog onAdded={() => load()} />
       <section className="panel glass">
         <h3>Add your own MCP server (by URL)</h3>

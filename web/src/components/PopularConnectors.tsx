@@ -3,7 +3,7 @@ import { api } from '../api';
 import { IconCheck, IconX } from './Icons';
 
 type Price = 'free' | 'free_tier' | 'paid';
-interface Popular {
+export interface Popular {
   key: string; name: string; description: string; category: string; url: string;
   auth: 'oauth' | 'oauth_app' | 'key' | 'none'; price: Price; priceNote: string;
   source: { kind: 'registry' | 'docs'; ref: string };
@@ -52,7 +52,7 @@ export function PopularConnectors({ onChange }: { onChange: () => void }) {
   );
 }
 
-function ConnectDialog({ c, redirectUrl, onClose, onDone }: { c: Popular; redirectUrl: string; onClose: () => void; onDone: () => void }) {
+export function ConnectDialog({ c, redirectUrl, onClose, onDone }: { c: Popular; redirectUrl: string; onClose: () => void; onDone: () => void }) {
   const [apiKey, setApiKey] = useState('');
   const [clientId, setClientId] = useState('');
   const [clientSecret, setClientSecret] = useState('');

@@ -14,6 +14,7 @@ import { delegateTool } from './agents.js';
 import { executeTool, modelTurn } from './loop.js';
 import { checkpoint, ensureTask, finishTask, backoffMs, MAX_AUTO_ATTEMPTS, MAX_TASK_STEPS, publicTask, savePlan, type PlanStep, type TaskRow } from './tasks.js';
 import { MEDIA_PRICES } from '../providers/budget.js';
+import { connectorHints } from '../mcp/marketplace.js';
 
 export interface DbMessage {
   id: string; seq: string; chat_id: string; role: 'user' | 'assistant' | 'tool'; status: string; meta: any; created_at: string;
@@ -140,6 +141,14 @@ async function buildSystem(userId: string, chat: { project_id: string | null }, 
   ];
   lines.push('', `Tools you can use now: ${tools.map((t) => t.id).join(', ') || 'none'}.`);
   const notConnected = [...unavailable, 'Music/sound-effect generation: not integrated in this version'];
+  const hints = await connectorHints(userId).catch(() => null);
+  if (hints) {
+    lines.push('', `Connectors (apps/services): working now: ${hints.connected.join(', ') || 'none'}.`
+      + (hints.attention.length ? ` Need the user's attention: ${hints.attention.join(', ')}.` : '')
+      + ` Can be connected in Settings → Connectors (Browse Connectors): ${hints.available.join(', ') || 'none'}.`
+      + ` Not possible (no public server): ${hints.unavailable.join(', ')}.`,
+      `When a request needs a service: use its connector tools if it is working; otherwise say plainly that it is not connected and which one to connect (or that it is not possible). Never pretend a connector action happened. Sending messages, publishing, deleting, buying and other changes ask the user first.`);
+  }
   lines.push(`Not connected right now (explain this plainly if the user needs it, and say what to set up in Settings): ${notConnected.join('; ')}.`);
   if (project) {
     lines.push('', `Current project: "${project.name}".`);

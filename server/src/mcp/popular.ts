@@ -77,6 +77,14 @@ export const POPULAR: PopularConnector[] = [
     url: 'https://mcp.stripe.com', auth: 'oauth', price: 'free', priceNote: 'Free to connect (Stripe takes its usual payment fees)', source: REG('com.stripe/mcp') },
   { key: 'zoom', name: 'Zoom Meetings', description: 'Your Zoom meetings, recordings and summaries.', category: 'productivity',
     url: 'https://mcp.zoom.us/mcp/meeting/streamable', auth: 'oauth', price: 'free_tier', priceNote: 'Zoom Basic (free); AI summaries need a paid plan', source: REG('io.github.zoom/zoom-meetings'), note: MAY_REFUSE },
+  { key: 'airtable', name: 'Airtable', description: 'Read and update your Airtable bases and records.', category: 'data',
+    url: 'https://mcp.airtable.com/mcp', auth: 'oauth', price: 'free_tier', priceNote: 'Airtable Free plan works (with its record limits)', source: REG('com.airtable/mcp'), note: MAY_REFUSE },
+  { key: 'railway', name: 'Railway', description: 'Projects, services, deployments and logs on Railway.', category: 'cloud',
+    url: 'https://mcp.railway.com/', auth: 'oauth', price: 'free_tier', priceNote: 'Railway trial / free credits; real hosting is paid by Railway', source: REG('com.railway/mcp'), note: MAY_REFUSE },
+  { key: 'taskaid', name: 'Taskaid', description: 'Tasks and projects you and your agents share in Taskaid.', category: 'productivity',
+    url: 'https://taskaid.ai/mcp', auth: 'oauth', price: 'free_tier', priceNote: 'Limits depend on your Taskaid plan', source: REG('ai.taskaid/taskaid'), note: MAY_REFUSE },
+  { key: 'vidiq', name: 'vidIQ', description: 'YouTube, Instagram and TikTok research and ideas.', category: 'media',
+    url: 'https://mcp.vidiq.com/mcp', auth: 'oauth', price: 'free_tier', priceNote: 'Free vidIQ account has limits; more data needs a vidIQ plan', source: REG('com.vidiq/mcp'), note: MAY_REFUSE },
   { key: 'cloudflare-docs', name: 'Cloudflare Docs', description: 'Search Cloudflare documentation.', category: 'development',
     url: 'https://docs.mcp.cloudflare.com/mcp', auth: 'none', price: 'free', priceNote: 'Free, no account', source: REG('com.cloudflare.mcp/mcp') },
 
@@ -97,6 +105,10 @@ export const POPULAR: PopularConnector[] = [
   { key: 'speko', name: 'Speko', description: 'Voice AI agents, calls and transcripts.', category: 'media',
     url: 'https://mcp.speko.ai/mcp', auth: 'key', price: 'paid', priceNote: 'Uses Speko credits', source: REG('ai.speko/mcp'),
     keyHeader: { name: 'Authorization', prefix: 'Bearer ', label: 'Speko API key (sk_…)', help: 'Speko dashboard → API keys → Create.' } },
+
+  { key: 'github', name: 'GitHub', description: 'Repositories, code, issues, pull requests and Actions.', category: 'development',
+    url: 'https://api.githubcopilot.com/mcp/', auth: 'key', price: 'free', priceNote: 'Free with a GitHub account', source: DOCS('https://github.com/github/github-mcp-server'),
+    keyHeader: { name: 'Authorization', prefix: 'Bearer ', label: 'GitHub personal access token', help: 'github.com → Settings → Developer settings → Personal access tokens → Fine-grained → choose the repos and permissions you allow → Generate.' } },
 
   // ---- Sign-in with your own free app (no dynamic registration at these services) ----
   { key: 'gmail', name: 'Gmail', description: 'Search and read your email, draft replies.', category: 'productivity',
@@ -125,6 +137,20 @@ export const NOT_AVAILABLE: { name: string; reason: string }[] = [
   { name: 'Shopify', reason: 'Shopify\'s official MCP servers run per store or on your computer, not as one public sign-in server.' },
   { name: 'PubMed', reason: 'No official public PubMed MCP server was found. The free Web search tool can still read PubMed pages.' },
   { name: 'Cardboard', reason: 'No public Cardboard MCP server address was found for outside apps.' },
+  { name: 'ClickUp', reason: 'No official ClickUp MCP server for outside apps was found in the MCP Registry (checked 2026-12-12).' },
+  { name: 'Superhuman Mail', reason: 'No official Superhuman MCP server for outside apps was found in the MCP Registry (checked 2026-12-12).' },
+  { name: 'Fastmail', reason: 'No official Fastmail MCP server for outside apps was found in the MCP Registry (checked 2026-12-12).' },
+  { name: 'Adobe', reason: 'No official Adobe MCP server for outside apps was found in the MCP Registry (checked 2026-12-12).' },
+  { name: 'Beautiful.ai', reason: 'No official Beautiful.ai MCP server for outside apps was found in the MCP Registry (checked 2026-12-12).' },
+  { name: 'OpusClip', reason: 'No official OpusClip MCP server for outside apps was found in the MCP Registry (checked 2026-12-12).' },
+  { name: 'Mailchimp', reason: 'No official Mailchimp MCP server for outside apps was found in the MCP Registry (checked 2026-12-12).' },
+  { name: 'ActiveCampaign', reason: 'No official ActiveCampaign MCP server for outside apps was found in the MCP Registry (checked 2026-12-12).' },
+  { name: 'Salesforce', reason: 'No official Salesforce MCP server for outside apps was found in the MCP Registry (checked 2026-12-12).' },
+  { name: 'Bitbucket', reason: 'No official Bitbucket MCP server for outside apps was found in the MCP Registry (checked 2026-12-12). Jira and Confluence work through the Atlassian connector.' },
+  { name: 'FactSet', reason: 'No official FactSet MCP server for outside apps was found in the MCP Registry (checked 2026-12-12). FactSet data also needs a paid FactSet subscription.' },
+  { name: 'Dovetail', reason: 'No official Dovetail MCP server for outside apps was found in the MCP Registry (checked 2026-12-12).' },
+  { name: 'RailCore', reason: 'No official RailCore MCP server for outside apps was found in the MCP Registry (checked 2026-12-12).' },
+  { name: 'AllTrails', reason: 'No official AllTrails MCP server for outside apps was found in the MCP Registry (checked 2026-12-12).' },
 ];
 
 export function getPopular(key: string): PopularConnector | undefined {
