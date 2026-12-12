@@ -4,7 +4,7 @@ import { go } from '../router';
 import { Composer, type Attachment } from './Composer';
 import { Crown, Horizon, Wordmark } from './Brand';
 import { Markdown } from './Markdown';
-import { IconCheck, IconCopy, IconEdit, IconFile, IconRefresh, IconTool, IconX } from './Icons';
+import { IconCheck, IconCopy, IconEdit, IconFile, IconRefresh, IconSpeaker, IconTool, IconX } from './Icons';
 
 /** A send started on the welcome screen, picked up after the new chat's view mounts. */
 let pendingSend: { chatId: string; text: string; atts: Attachment[] } | null = null;
@@ -228,6 +228,7 @@ function AssistantMsg({ m, results, live, route, isLast, busy, onRegenerate }: {
               {copied ? <IconCheck width={15} /> : <IconCopy width={15} />}
             </button>
           )}
+          {!streaming && text && 'speechSynthesis' in window && <ReadAloud text={text} />}
           {isLast && !busy && <button className="icon-btn tiny" title="Regenerate" onClick={onRegenerate}><IconRefresh width={15} /></button>}
         </div>
       </div>
@@ -235,10 +236,30 @@ function AssistantMsg({ m, results, live, route, isLast, busy, onRegenerate }: {
   );
 }
 
+/** Free text-to-speech: the phone's / browser's own voice, offline, no key. Picks a Hindi voice for Devanagari text. */
+function ReadAloud({ text }: { text: string }) {
+  const [on, setOn] = useState(false);
+  const toggle = () => {
+    const synth = window.speechSynthesis;
+    if (on) { synth.cancel(); setOn(false); return; }
+    synth.cancel();
+    const plain = text.replace(/```[\s\S]*?```/g, ' ').replace(/[#*_`>|[\]()]/g, ' ').replace(/https?:\/\/\S+/g, ' ').slice(0, 6000);
+    const u = new SpeechSynthesisUtterance(plain);
+    const hindi = /[\u0900-\u097F]/.test(plain);
+    const voices = synth.getVoices();
+    const v = voices.find((x) => x.lang.startsWith(hindi ? 'hi' : 'en-IN')) ?? voices.find((x) => x.lang.startsWith(hindi ? 'hi' : 'en'));
+    if (v) { u.voice = v; u.lang = v.lang; } else if (hindi) u.lang = 'hi-IN';
+    u.onend = u.onerror = () => setOn(false);
+    synth.speak(u); setOn(true);
+  };
+  return <button className={`icon-btn tiny${on ? ' on' : ''}`} title={on ? 'Stop reading' : 'Read aloud (free)'} onClick={toggle}><IconSpeaker width={15} /></button>;
+}
+
 const FRIENDLY: Record<string, string> = {
   web_search: 'Web search', browse_page: 'Read web page', call_api: 'API call', run_javascript: 'Run code',
   list_files: 'List files', read_file: 'Read file', search_files: 'Search files', create_file: 'Create file',
   remember: 'Save to memory', generate_image: 'Generate image', text_to_speech: 'Text to speech', delegate_task: 'Specialist agent',
+  make_video: 'Make video', edit_video: 'Edit video', generate_video: 'AI video (paid)',
 };
 
 function ToolStep({ call, result, live, awaiting }: { call: any; result?: Msg; live?: LiveTool; awaiting: boolean }) {

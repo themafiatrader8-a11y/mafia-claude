@@ -9,6 +9,7 @@ import { maskSecret } from '../lib/crypto.js';
 import { toolStatuses } from '../tools/registry.js';
 import { sttAvailable, transcribe } from '../tools/media.js';
 import { searchAvailable } from '../tools/web.js';
+import { freeToolsMap } from '../tools/free-map.js';
 import { AGENTS } from '../brain/agents.js';
 
 export const settingsRouter = Router();
@@ -24,8 +25,10 @@ settingsRouter.get('/', async (req, res) => {
 });
 
 const Put = z.object({
-  search: z.object({ provider: z.enum(['tavily', 'brave', 'searxng']).nullable(), baseUrl: z.string().url().max(300).optional().or(z.literal('')) }).optional(),
+  search: z.object({ provider: z.enum(['free', 'duckduckgo', 'wikipedia', 'tavily', 'brave', 'searxng', 'off']).nullable(), baseUrl: z.string().url().max(300).optional().or(z.literal('')) }).optional(),
   searchKey: z.string().trim().max(300).optional(),
+  /** Free-account keys for free services (empty string removes it). */
+  pollinationsKey: z.string().trim().max(300).optional(),
   permissions: z.record(z.string().max(80), z.enum(['auto', 'confirm', 'off'])).optional(),
   routing: z.object({ fallback: z.boolean().optional(), preferLocal: z.boolean().optional(), preferFree: z.boolean().optional() }).optional(),
   memoryEnabled: z.boolean().optional(),
@@ -45,13 +48,21 @@ settingsRouter.put('/', async (req, res) => {
     if (prov !== 'tavily' && prov !== 'brave') throw new HttpError(400, 'Choose Tavily or Brave before adding a key');
     newSecrets = { ...secrets, [`${prov}_key`]: b.searchKey };
   }
+  if (b.pollinationsKey !== undefined) {
+    newSecrets = { ...(newSecrets ?? secrets) };
+    if (b.pollinationsKey) newSecrets.pollinations_key = b.pollinationsKey; else delete newSecrets.pollinations_key;
+  }
   await saveSettings(req.user!.id, next, newSecrets);
-  await audit(req.user!.id, 'settings.update', { fields: Object.keys(b).filter((k) => k !== 'searchKey') }, req.ip);
+  await audit(req.user!.id, 'settings.update', { fields: Object.keys(b).filter((k) => k !== 'searchKey' && k !== 'pollinationsKey') }, req.ip);
   res.json({ ok: true });
 });
 
 settingsRouter.get('/tools', async (req, res) => {
   res.json({ tools: await toolStatuses(req.user!.id), agents: Object.entries(AGENTS).map(([id, a]) => ({ id, brief: a.brief, tools: a.tools })) });
+});
+
+settingsRouter.get('/free-tools', async (req, res) => {
+  res.json({ rows: await freeToolsMap(req.user!.id) });
 });
 
 settingsRouter.get('/audit', async (req, res) => {

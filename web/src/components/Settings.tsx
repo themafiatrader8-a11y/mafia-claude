@@ -4,7 +4,7 @@ import { go } from '../router';
 import { IconTrash } from './Icons';
 
 const TABS: [string, string][] = [
-  ['providers', 'AI Providers'], ['search', 'Web search'], ['connectors', 'Connectors (MCP)'], ['tools', 'Tools & permissions'],
+  ['providers', 'AI Providers'], ['free', 'Free tools'], ['search', 'Web search'], ['connectors', 'Connectors (MCP)'], ['tools', 'Tools & permissions'],
   ['memory', 'Memory'], ['usage', 'Usage'], ['account', 'Account & security'],
 ];
 
@@ -16,6 +16,7 @@ export function SettingsPage({ tab, user }: { tab: string; user: User }) {
         {TABS.map(([id, label]) => <button key={id} role="tab" aria-selected={tab === id} className={tab === id ? 'on' : ''} onClick={() => go(`/settings/${id}`)}>{label}</button>)}
       </div>
       {tab === 'providers' && <Providers />}
+      {tab === 'free' && <FreeTools />}
       {tab === 'search' && <Search />}
       {tab === 'connectors' && <Connectors />}
       {tab === 'tools' && <Tools />}
@@ -211,13 +212,54 @@ function QuickSetup({ onDone, hasWorking }: { onDone: () => void; hasWorking: bo
   );
 }
 
+const FREE_LABEL: Record<string, [string, string]> = { free: ['Free', 'ok'], free_key: ['Free with free key', 'warn'], not_possible: ['Not possible free', 'bad'] };
+
+function FreeTools() {
+  const [rows, setRows] = useState<any[] | null>(null);
+  const [saved, setSaved] = useState<string | undefined>();
+  const [key, setKey] = useState('');
+  const [msg, setMsg] = useState('');
+  const load = () => Promise.all([api.get('/settings/free-tools'), api.get('/settings')]).then(([f, s]) => { setRows(f.rows); setSaved(s.secrets.pollinations_key); });
+  useEffect(() => { load(); }, []);
+  const save = async (v: string) => {
+    setMsg('');
+    try { await api.put('/settings', { pollinationsKey: v }); setKey(''); await load(); setMsg(v ? 'Saved' : 'Removed'); } catch (e: any) { setMsg(e.message); }
+  };
+  if (!rows) return null;
+  return (
+    <div className="settings-body">
+      <p className="muted">Everything here works without paying. "Free" needs nothing. "Free with free key" needs a free sign-up (no card). "Not possible free" means no free service exists for it anywhere, so it is not faked.</p>
+      <section className="panel glass">
+        <div className="p-title">Free AI pictures (Pollinations)</div>
+        <div className="muted small">Sign in free at <a href="https://enter.pollinations.ai" target="_blank" rel="noreferrer">enter.pollinations.ai</a>, copy your key, paste it here. Used for images and for video scenes. Free daily allowance; no card.</div>
+        <div className="form-grid">
+          <label>Pollinations key {saved && <span className="muted small">(saved {saved})</span>}<input type="password" value={key} onChange={(e) => setKey(e.target.value)} placeholder="Paste free key" /></label>
+        </div>
+        <div className="row-end">{msg && <span className="muted small">{msg}</span>}{saved && <button className="btn" onClick={() => save('')}>Remove</button>}<button className="btn primary" disabled={!key} onClick={() => save(key)}>Save</button></div>
+      </section>
+      <section className="panel glass free-table">
+        {rows.map((r) => (
+          <div key={r.id} className="free-row">
+            <div className="free-head"><b>{r.capability}</b> <span className={`status ${FREE_LABEL[r.status][1]}`}>{FREE_LABEL[r.status][0]}</span>
+              {r.status !== 'not_possible' && <span className={`status ${r.ready ? "ok" : "idle"}`}>{r.ready ? 'Ready' : 'Setup needed'}</span>}</div>
+            <div className="small">{r.freeRoute}</div>
+            <div className="muted small">Paid in Claude: {r.paidInClaude}</div>
+            {r.howTo && !r.ready && <div className="small">How: {r.howTo}</div>}
+            {r.why && <div className="muted small">{r.why}</div>}
+          </div>
+        ))}
+      </section>
+    </div>
+  );
+}
+
 function Search() {
   const [s, setS] = useState<any>(null);
   const [prov, setProv] = useState<string>('');
   const [key, setKey] = useState('');
   const [url, setUrl] = useState('');
   const [msg, setMsg] = useState('');
-  const load = () => api.get('/settings').then((r) => { setS(r); setProv(r.settings.search?.provider ?? ''); setUrl(r.settings.search?.baseUrl ?? ''); });
+  const load = () => api.get('/settings').then((r) => { setS(r); setProv(r.settings.search?.provider ?? 'free'); setUrl(r.settings.search?.baseUrl ?? ''); });
   useEffect(() => { load(); }, []);
   const save = async () => {
     setMsg('');
@@ -227,13 +269,15 @@ function Search() {
   if (!s) return null;
   return (
     <div className="settings-body">
-      <p className="muted">Web research is optional. When a search provider is connected, the assistant decides on its own when to search, opens pages, compares sources and gives you links. Opening a specific web page works without a search provider.</p>
+      <p className="muted">Web search is free and on by default (DuckDuckGo, with Wikipedia as backup), no key needed. The assistant decides on its own when to search, opens pages, compares sources and gives you links. Tavily, Brave and SearXNG are optional.</p>
       <section className="panel glass">
         <div className="p-title">Status: <Status s={s.search.ok ? 'working' : 'not_connected'} /></div>
         {!s.search.ok && <div className="muted small">{s.search.reason}</div>}
+        {s.search.ok && s.search.note && <div className="muted small">{s.search.note}</div>}
         <div className="form-grid">
           <label>Search provider<select value={prov} onChange={(e) => setProv(e.target.value)}>
-            <option value="">None</option><option value="tavily">Tavily (API key)</option><option value="brave">Brave Search (API key)</option><option value="searxng">SearXNG (your own instance)</option>
+            <option value="free">Free: DuckDuckGo + Wikipedia (no key)</option><option value="duckduckgo">DuckDuckGo only (no key)</option><option value="wikipedia">Wikipedia only (no key)</option>
+            <option value="tavily">Tavily (API key)</option><option value="brave">Brave Search (API key)</option><option value="searxng">SearXNG (your own instance)</option><option value="off">Off</option>
           </select></label>
           {(prov === 'tavily' || prov === 'brave') && <label>API key {s.secrets[`${prov}_key`] && <span className="muted small">(saved {s.secrets[`${prov}_key`]})</span>}<input type="password" value={key} onChange={(e) => setKey(e.target.value)} placeholder="Paste key" /></label>}
           {prov === 'searxng' && <label>SearXNG URL<input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://search.example.com" /></label>}

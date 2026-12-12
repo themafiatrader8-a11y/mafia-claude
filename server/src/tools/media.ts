@@ -2,7 +2,14 @@ import { z } from 'zod';
 import { connOf, listProviders, type ProviderRow } from '../providers/store.js';
 import type { ProviderConn } from '../providers/types.js';
 import { saveFile } from '../lib/storage.js';
+import { getSettings } from '../lib/settings.js';
 import type { ToolDef } from './types.js';
+
+/** Pollinations: free AI images with a free account key (enter.pollinations.ai). */
+const POLLINATIONS_URL = () => (process.env.POLLINATIONS_URL ?? 'https://gen.pollinations.ai').replace(/\/+$/, '');
+export async function pollinationsKey(userId: string): Promise<string | null> {
+  return (await getSettings(userId)).secrets.pollinations_key || null;
+}
 
 /**
  * Media tools run on the user's own provider keys:
@@ -78,21 +85,34 @@ export function pcmToWav(pcm: Buffer, sampleRate = 24000, channels = 1): Buffer 
 const ImgIn = z.object({ prompt: z.string().min(3).max(4000), size: z.enum(['1024x1024', '1536x1024', '1024x1536']).optional() });
 export const generateImage: ToolDef<typeof ImgIn> = {
   id: 'generate_image', name: 'Generate image', category: 'media',
-  description: 'Create an image from a text description (OpenAI gpt-image-1, or Gemini image model). Costs the user API credits; Gemini image needs a key with billing. Use only when the user asks for an image.',
+  description: 'Create an image from a text description. Tries free Pollinations first (if the user added a free key), then OpenAI gpt-image-1, then Gemini image (paid). Use only when the user asks for an image.',
   input: ImgIn,
   schema: { type: 'object', properties: { prompt: { type: 'string' }, size: { type: 'string', enum: ['1024x1024', '1536x1024', '1024x1536'] } }, required: ['prompt'] },
-  auth: 'OpenAI API key, or a Gemini API key with billing enabled.', permission: 'auto', timeoutMs: 180_000,
+  auth: 'Free Pollinations key, or OpenAI API key, or a Gemini API key with billing enabled.', permission: 'auto', timeoutMs: 180_000,
   async available({ userId }) {
     const m = await mediaConns(userId);
+    if (await pollinationsKey(userId)) return { ok: true, note: 'Free: uses your free Pollinations key first.' };
     if (m.openai) return { ok: true };
-    if (m.gemini) return { ok: true, note: 'Uses Gemini: works only if billing is enabled on your Gemini key (free keys have no image quota).' };
-    return { ok: false, reason: 'Needs a working OpenAI provider, or a Gemini provider with billing (Settings → AI Providers).' };
+    if (m.gemini) return { ok: true, note: 'Uses Gemini: works only if billing is enabled on your Gemini key (free keys have no image quota). For free images add a free Pollinations key (Settings → Free tools).' };
+    return { ok: false, reason: 'Add a free Pollinations key (Settings → Free tools), or a working OpenAI provider, or a Gemini provider with billing.' };
   },
   async run(args, ctx) {
     const m = await mediaConns(ctx.userId);
     let png: Buffer | null = null;
     let mime = 'image/png';
     const errors: string[] = [];
+    const pk = await pollinationsKey(ctx.userId);
+    if (pk) {
+      const [w, h] = (args.size ?? '1024x1024').split('x');
+      ctx.progress?.('Generating with Pollinations (free)');
+      try {
+        const r = await fetch(`${POLLINATIONS_URL()}/image/${encodeURIComponent(args.prompt)}?width=${w}&height=${h}&nologo=true&private=true`, {
+          signal: ctx.signal, headers: { authorization: `Bearer ${pk}` } });
+        const type = r.headers.get('content-type') ?? '';
+        if (r.ok && type.startsWith('image/')) { png = Buffer.from(await r.arrayBuffer()); mime = type.split(';')[0]; }
+        else errors.push(`Pollinations: HTTP ${r.status}${r.status === 401 || r.status === 403 ? ' (key rejected)' : r.status === 402 || r.status === 429 ? ' (free daily allowance used up, try later)' : ''}`);
+      } catch (e: any) { errors.push(`Pollinations: ${e.message}`); }
+    }
     if (m.openai) {
       const r = await fetch(`${m.openai.baseUrl}/images/generations`, { method: 'POST', signal: ctx.signal,
         headers: { 'content-type': 'application/json', authorization: `Bearer ${m.openai.apiKey}` },
@@ -169,6 +189,31 @@ export const textToSpeech: ToolDef<typeof TtsIn> = {
   },
 };
 
+/** Gemini TTS to a WAV buffer, for the free video maker. Null when no Gemini key is connected. */
+export async function geminiSpeakWav(userId: string, text: string, voice: string | undefined, signal: AbortSignal): Promise<Buffer | null> {
+  const m = await mediaConns(userId);
+  if (!m.gemini) return null;
+  const model = geminiModel(m.gemini.models, [/^gemini-[\d.]+-flash-tts$/, /flash.*tts/, /tts/], 'gemini-2.5-flash-preview-tts');
+  const v = GEMINI_VOICES.find((x) => x.toLowerCase() === voice?.toLowerCase()) ?? 'Kore';
+  const j = await geminiGenerate(m.gemini, model, {
+    contents: [{ parts: [{ text }] }],
+    generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: v } } } },
+  }, signal).catch((e) => { throw new Error(mediaFail('Gemini speech', 'Gemini', e)); });
+  const part = inlinePart(j, 'audio/');
+  if (!part) throw new Error('Gemini returned no audio');
+  const raw = Buffer.from(part.data, 'base64');
+  return /wav/.test(part.mime) ? raw : pcmToWav(raw, Number(part.mime.match(/rate=(\d+)/)?.[1] ?? 24000));
+}
+
+/** Free image for the video maker: Pollinations with the user's free key. */
+export async function pollinationsImage(userId: string, prompt: string, w: number, h: number, signal: AbortSignal): Promise<Buffer | null> {
+  const pk = await pollinationsKey(userId);
+  if (!pk) return null;
+  const r = await fetch(`${POLLINATIONS_URL()}/image/${encodeURIComponent(prompt)}?width=${w}&height=${h}&nologo=true&private=true`, { signal, headers: { authorization: `Bearer ${pk}` } });
+  if (!r.ok || !(r.headers.get('content-type') ?? '').startsWith('image/')) throw new Error(`Pollinations HTTP ${r.status}`);
+  return Buffer.from(await r.arrayBuffer());
+}
+
 // ---------------------------------------------------------------- video (Veo)
 
 /** How often to check a running video job (tests shorten it). */
@@ -177,7 +222,7 @@ const VEO_MODELS = ['veo-3.1-fast-generate-preview', 'veo-3.1-generate-preview',
 const VidIn = z.object({ prompt: z.string().min(3).max(2000), aspect_ratio: z.enum(['16:9', '9:16']).optional() });
 export const generateVideo: ToolDef<typeof VidIn> = {
   id: 'generate_video', name: 'Generate video', category: 'media',
-  description: 'Create a short video clip (about 8 seconds, with sound) from a text description using Google Veo through the user\'s Gemini key. Needs a Gemini key with billing; it is charged per second of video, so the user is asked to approve each call. Takes 1-6 minutes.',
+  description: 'PAID. Only for photo-real AI footage when the user explicitly asks for it and accepts paying; for any normal "make a video" request use the free make_video tool instead. Creates a short video clip (about 8 seconds, with sound) from a text description using Google Veo through the user\'s Gemini key. Needs a Gemini key with billing; it is charged per second of video, so the user is asked to approve each call. Takes 1-6 minutes.',
   input: VidIn,
   schema: { type: 'object', properties: { prompt: { type: 'string', description: 'Detailed scene description: subject, action, camera, style, sound' }, aspect_ratio: { type: 'string', enum: ['16:9', '9:16'] } }, required: ['prompt'] },
   auth: 'Gemini API key with billing enabled (Veo has no free tier).', permission: 'confirm', timeoutMs: 9 * 60_000,

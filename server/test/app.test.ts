@@ -545,7 +545,11 @@ describe('security', () => {
   });
   it('tool catalogue shows honest availability', async () => {
     const tools = (await alice.get('/settings/tools')).body.tools;
-    expect(tools.find((t: any) => t.id === 'web_search').available).toBe(false);
+    // Web search is free by default (DuckDuckGo + Wikipedia, no key); only an explicit "off" disables it.
+    expect(tools.find((t: any) => t.id === 'web_search').available).toBe(true);
+    expect((await bob.put('/settings', { search: { provider: 'off' } })).status).toBe(200);
+    expect((await bob.get('/settings/tools')).body.tools.find((t: any) => t.id === 'web_search').available).toBe(false);
+    expect((await bob.put('/settings', { search: { provider: null } })).status).toBe(200);
     // alice has Gemini but no OpenAI: image/video are usable only with billing, so they show as partial, not plain "working".
     const img = tools.find((t: any) => t.id === 'generate_image');
     expect(img.available).toBe(true);

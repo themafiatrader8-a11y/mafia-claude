@@ -7,9 +7,11 @@ import { createFile, listFiles, readFileTool, searchFilesTool } from './files.js
 import { runJavascript } from './code.js';
 import { rememberTool } from './memory.js';
 import { generateImage, generateVideo, textToSpeech } from './media.js';
+import { editVideo } from './video-edit.js';
+import { makeVideo } from './video-maker.js';
 import { untrusted, type ToolContext, type ToolDef, type ToolResult } from './types.js';
 
-export const BUILTIN_TOOLS: ToolDef<any>[] = [webSearch, browsePage, callApi, runJavascript, listFiles, readFileTool, searchFilesTool, createFile, rememberTool, generateImage, textToSpeech, generateVideo];
+export const BUILTIN_TOOLS: ToolDef<any>[] = [webSearch, browsePage, callApi, runJavascript, listFiles, readFileTool, searchFilesTool, createFile, rememberTool, generateImage, textToSpeech, makeVideo, editVideo, generateVideo];
 
 /** A tool as resolved for one request (built-in, agent or MCP). */
 export interface ResolvedTool {
