@@ -25,6 +25,7 @@ own codebase, database, auth and deployment.
 | Video generation | Partially working | Google Veo through the Gemini key (**paid only, no free tier**). Asks for approval before every video. Mock-tested only (start → poll → download). |
 | Music / sound effects | Not connected | Not integrated (Google Lyria is paid-only). |
 | MCP connectors (remote HTTP: Streamable HTTP, SSE fallback) | Working | Tested with a real MCP server (official SDK): auth, discovery, auto-routing, approval for write tools, disconnect. stdio servers are intentionally not supported (security). |
+| MCP catalog (Settings > Connectors) | Working | Search the official public MCP Registry (registry.modelcontextprotocol.io, free, no key), filter by "no key needed", one-tap add with a key form, automatic connection test, and a live count of tools that actually work. Servers that need an OAuth sign-in are not supported yet and show as failed. |
 | Specialist agents (research, web research, coding, debugging, analysis, documents, planning) | Working (mock-tested) | Run their own tool loop under the brain; only get tools that need no approval. |
 | Projects, files (upload, PDF/DOCX/text parsing, search, download), memory | Working | Per-user isolation tested. |
 | Security: encrypted secrets, SSRF guard, sandbox, audit log, untrusted-content wrapping | Working | Tested. See "Security notes" for limits. |
@@ -121,6 +122,7 @@ All server settings live in `.env` (see `.env.example`):
 | `ALLOW_REGISTRATION` | no | 1 | `0` closes sign-up |
 | `MAX_OUTPUT_TOKENS` | no | 8192 | Max tokens per model step |
 | `MAX_AGENT_STEPS` | no | 12 | Max plan/act steps per message |
+| `MCP_REGISTRY_URL` | no | https://registry.modelcontextprotocol.io | MCP Registry used by the connector catalog |
 | `SEND_LIMIT_PER_MIN` | no | 30 | Chat messages per user per minute |
 | `ALLOW_PRIVATE_FETCH` | no | 0 | `1` lets tools/MCP reach private network addresses (dev only) |
 

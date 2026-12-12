@@ -11,7 +11,7 @@ export interface McpToolInfo { name: string; description: string; inputSchema: R
 export interface McpServerRow {
   id: string; user_id: string; name: string; url: string; category: string; headers_enc: string | null;
   permission: 'auto' | 'confirm' | 'smart'; enabled: boolean; status: 'not_tested' | 'working' | 'failed';
-  status_detail: string | null; tools: McpToolInfo[]; last_tested_at: string | null;
+  status_detail: string | null; tools: McpToolInfo[]; last_tested_at: string | null; registry_name?: string | null;
 }
 
 interface Live { client: Client; lastUsed: number }
