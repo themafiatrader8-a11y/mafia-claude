@@ -464,6 +464,12 @@ function Tools() {
   return (
     <div className="settings-body">
       <p className="muted">These are the built-in capabilities the assistant can use on its own. You never need to open them; this page only shows what is available and lets you control permissions.</p>
+      {data.geminiWarnings?.some((w: any) => w.dropped) && (
+        <div className="notice small" style={{ display: 'block', margin: '0 0 12px' }}>
+          <b>Gemini can't use these tools</b> (their input format isn't supported by Gemini). Chat still works: Gemini answers without them, other AIs still use them.
+          <ul>{data.geminiWarnings.filter((w: any) => w.dropped).map((w: any) => <li key={w.tool}><b>{w.label}</b> <span className="muted">{w.message}</span></li>)}</ul>
+        </div>
+      )}
       <div className="table-wrap"><table className="tbl">
         <thead><tr><th>Capability</th><th>Status</th><th>Needs</th><th>Permission</th></tr></thead>
         <tbody>{data.tools.map((t: any) => (
