@@ -18,6 +18,7 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
   const [busy, setBusy] = useState(false);
   const [live, setLive] = useState<Record<string, LiveTool>>({});
   const [confirm, setConfirm] = useState<Confirm | null>(null);
+  const [task, setTask] = useState<any>(null);
   const [error, setError] = useState<{ text: string; code?: string; retry?: () => void } | null>(null);
   const [reconnecting, setReconnecting] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
@@ -38,6 +39,7 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
     try {
       const r = await api.get(`/chats/${chatId}`);
       setMsgs(r.messages);
+      setTask(r.task ?? null);
       const last = [...r.messages].reverse().find((m: Msg) => m.role === 'assistant');
       if (last?.status === 'awaiting_confirmation' && last.meta?.pendingCallId) {
         const c = (last.content.toolCalls ?? []).find((x: any) => x.id === last.meta.pendingCallId);
@@ -68,6 +70,8 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
       case 'fallback': setRoute((r) => ({ ...r, [e.messageId]: `${e.from} unavailable, trying another model…` })); break;
       case 'tool_start': setLive((l) => ({ ...l, [e.callId]: { callId: e.callId, toolName: e.toolName, notes: [] } })); break;
       case 'tool_progress': setLive((l) => (l[e.callId] ? { ...l, [e.callId]: { ...l[e.callId], notes: [...l[e.callId].notes.slice(-4), e.note] } } : l)); break;
+      case 'task': setTask(e.task); break;
+      case 'plan': setTask((t: any) => (t ? { ...t, plan: e.plan } : t)); break;
       case 'confirm': setConfirm({ callId: e.callId, tool: e.tool, toolName: e.toolName, args: e.args, reason: e.reason }); break;
       // Provider errors are already shown inside the failed reply; only show other errors (length limit, refusal…) here.
       case 'error': if (!['provider_error', 'no_provider', 'empty_reply', 'all_limited', 'budget_over'].includes(e.code)) setError({ text: e.error, code: e.code }); break;
@@ -147,6 +151,15 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
   };
   const stop = async () => { if (chatId) await api.post(`/chats/${chatId}/stop`).catch(() => {}); abortRef.current?.abort(); };
   const regenerate = () => chatId && run('/regenerate', {}, chatId);
+  // A queued/interrupted long task resumes on the server by itself: check now and then and re-attach when it runs.
+  useEffect(() => {
+    if (!chatId || busy || !task || !['queued', 'interrupted'].includes(task.status)) return;
+    const t = setInterval(() => { api.get(`/chats/${chatId}/task`).then((r) => { if (r.running) load(); else setTask(r.task); }).catch(() => {}); }, 15000);
+    return () => clearInterval(t);
+  }, [chatId, busy, task, load]);
+  const resumeNow = () => chatId && run('/task/resume', {}, chatId);
+  const cancelTask = () => chatId && api.post(`/chats/${chatId}/task/cancel`, {}).then((r) => setTask(r.task)).catch((e) => setError({ text: e.message }));
+
   const decide = (approve: boolean) => confirm && chatId && run('/decision', { callId: confirm.callId, approve }, chatId);
   const saveEdit = () => {
     if (!editing || !chatId || !editing.text.trim()) return;
@@ -229,6 +242,7 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
                 {error.retry && !busy && <button className="btn ghost small" onClick={() => { const r = error.retry!; setError(null); r(); }}><IconRefresh width={14} /> Retry</button>}
               </div>
             )}
+            <TaskBar task={task} busy={busy} onResume={resumeNow} onCancel={cancelTask} />
             {reconnecting && busy && (
               <div className="meta-line warn reconnecting"><span className="spin" /> Connection lost. Reconnecting… the reply keeps going on the server.</div>
             )}
@@ -309,10 +323,12 @@ function AssistantMsg({ m, results, live, route, isLast, busy, onRegenerate }: {
   m: Msg; results: Map<string, Msg>; live: Record<string, LiveTool>; route?: string; isLast: boolean; busy: boolean; onRegenerate: () => void;
 }) {
   const [copied, setCopied] = useState(false);
-  const calls: any[] = m.content.toolCalls ?? [];
+  const calls: any[] = (m.content.toolCalls ?? []).filter((c: any) => c.name !== 'update_plan');
   const streaming = m.status === 'streaming';
   const via = route ?? (m.meta?.provider ? `${m.meta.provider} · ${m.meta.model}` : '');
   const text: string = m.content.text ?? '';
+  // A step that only updated the plan checklist has nothing else to show.
+  if (!text && !calls.length && m.status === 'complete' && (m.content.toolCalls ?? []).length) return null;
   return (
     <div className="msg assistant">
       <div className="avatar"><Crown size={30} /></div>
@@ -380,6 +396,36 @@ function ToolStep({ call, result, live, awaiting }: { call: any; result?: Msg; l
         <div className="step-body">
           <div className="step-k">Input</div><pre>{JSON.stringify(call.args, null, 2).slice(0, 4000)}</pre>
           {r && <><div className="step-k">Result</div><pre>{String(r.content).replace(/<\/?untrusted_content[^>]*>/g, '').slice(0, 6000)}</pre></>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Long-task status: live plan checklist while working, and queued/interrupted state with auto-retry time. */
+function TaskBar({ task, busy, onResume, onCancel }: { task: any; busy: boolean; onResume: () => void; onCancel: () => void }) {
+  if (!task) return null;
+  const plan: { title: string; status: string }[] = task.plan ?? [];
+  const showPlan = plan.length > 0 && (busy || !['done', 'superseded', 'cancelled'].includes(task.status));
+  const waiting = !busy && ['queued', 'interrupted'].includes(task.status);
+  const failed = !busy && task.status === 'failed' && task.steps > 0;
+  if (!showPlan && !waiting && !failed) return null;
+  const at = task.nextRetryAt ? new Date(task.nextRetryAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+  return (
+    <div className="taskbar glass">
+      {showPlan && (
+        <ol className="plan">{plan.map((p, i) => <li key={i} className={'plan-' + p.status}><span className="plan-dot" />{p.title}</li>)}</ol>
+      )}
+      {waiting && (
+        <div className="task-wait">
+          <span>{task.status === 'interrupted' ? 'Task was interrupted (server restart). Resuming from the last saved step…' : `Queued: all AIs are busy or at their limit. Auto retry${at ? ` at ${at}` : ''} (try ${task.attempts + 1} of ${task.maxAttempts}). Progress is saved.`}</span>
+          <span className="row-end"><button className="btn ghost small" onClick={onCancel}>Cancel</button><button className="btn primary small" onClick={onResume}>Retry now</button></span>
+        </div>
+      )}
+      {failed && (
+        <div className="task-wait">
+          <span>Task stopped after {task.steps} saved step{task.steps === 1 ? '' : 's'}.</span>
+          <span className="row-end"><button className="btn primary small" onClick={onResume}>Resume from last step</button></span>
         </div>
       )}
     </div>

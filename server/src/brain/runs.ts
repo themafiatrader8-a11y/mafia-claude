@@ -1,5 +1,7 @@
 import { q } from '../db/pool.js';
-import { runChat, type BrainEvent } from './orchestrator.js';
+import { isRunning, runChat, type BrainEvent } from './orchestrator.js';
+import { claimDue, trimFailedTail } from './tasks.js';
+import { audit } from '../lib/audit.js';
 
 /**
  * A reply keeps running on the server even if the phone loses network or the app goes to the background
@@ -26,7 +28,7 @@ export function activeRun(chatId: string, userId: string): Run | undefined {
   return r && r.userId === userId ? r : undefined;
 }
 
-export function startRun(userId: string, chatId: string, decision?: { callId: string; approve: boolean }): Run {
+export function startRun(userId: string, chatId: string, decision?: { callId: string; approve: boolean }, auto = false): Run {
   const run: Run = { userId, events: [], listeners: new Set(), done: false, ctrl: new AbortController() };
   runs.set(chatId, run);
   const emit = (e: BrainEvent) => {
@@ -35,7 +37,7 @@ export function startRun(userId: string, chatId: string, decision?: { callId: st
   };
   (async () => {
     try {
-      await runChat({ userId, chatId, emit, signal: run.ctrl.signal, decision });
+      await runChat({ userId, chatId, emit, signal: run.ctrl.signal, decision, auto });
     } catch (e) {
       console.error(e);
       emit({ type: 'error', error: 'Something went wrong on the server while answering. Tap Retry.', code: 'server_error' });
@@ -64,3 +66,32 @@ export function follow(run: Run, from: number, send: (e: BrainEvent, index: numb
     closed.then(finish);
   });
 }
+
+// ------------------------------------------------------------------ background resume of long tasks
+
+/** Resumes one task now (scheduler or the user's "Resume" button). */
+export async function resumeTask(userId: string, chatId: string, auto: boolean): Promise<Run | null> {
+  if (isRunning(chatId) || activeRun(chatId, userId)?.done === false) return null;
+  await trimFailedTail(chatId);
+  return startRun(userId, chatId, undefined, auto);
+}
+
+let timer: NodeJS.Timeout | undefined;
+
+/** Every 15 s: resume queued tasks whose retry time has come, and tasks cut off by a restart. */
+export function startTaskScheduler(intervalMs = Number(process.env.TASK_TICK_MS ?? 15_000)): void {
+  if (timer) return;
+  const tick = async () => {
+    try {
+      for (const t of await claimDue()) {
+        const r = await resumeTask(t.user_id, t.chat_id, true);
+        if (r) await audit(t.user_id, 'task.resume', { task: t.id, attempt: t.attempts });
+      }
+    } catch (e) { console.error('task scheduler', e); }
+  };
+  timer = setInterval(tick, intervalMs);
+  timer.unref();
+  void tick();
+}
+
+export function stopTaskScheduler(): void { if (timer) clearInterval(timer); timer = undefined; }

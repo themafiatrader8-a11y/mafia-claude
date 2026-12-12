@@ -395,3 +395,19 @@ code.copy { cursor: pointer; overflow-wrap: anywhere; padding: 2px 6px; border-r
 .budget-bar.warn span { background: var(--warn); }
 .budget-bar.over span { background: var(--bad); }
 .check-row.tight { margin: 0; gap: 6px; }
+
+/* Long tasks: live plan checklist + queued / interrupted state */
+.taskbar { border-radius: 14px; padding: 10px 14px; margin-left: 42px; display: flex; flex-direction: column; gap: 8px; font-size: 14px; }
+.taskbar .plan { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
+.taskbar .plan li { display: flex; align-items: center; gap: 8px; opacity: .85; }
+.taskbar .plan-dot { width: 10px; height: 10px; border-radius: 50%; border: 2px solid rgba(255,255,255,.4); flex: none; }
+.taskbar .plan-in_progress { opacity: 1; font-weight: 600; }
+.taskbar .plan-in_progress .plan-dot { border-color: #f5c542; background: rgba(245,197,66,.35); animation: pulse 1.2s infinite; }
+.taskbar .plan-done .plan-dot { border-color: #4ade80; background: #4ade80; }
+.taskbar .plan-done { text-decoration: line-through; opacity: .6; }
+.taskbar .plan-failed .plan-dot { border-color: #f87171; background: #f87171; }
+.taskbar .task-wait { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; color: #fde68a; }
+.ledger { margin-top: 10px; }
+.ledger-table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+.ledger-table th, .ledger-table td { text-align: left; padding: 4px 6px; border-bottom: 1px solid rgba(255,255,255,.08); }
+@media (max-width: 860px) { .taskbar { margin-left: 0; } }

@@ -157,3 +157,24 @@ CREATE TABLE IF NOT EXISTS audit_log (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS audit_user ON audit_log(user_id, created_at DESC);
+
+-- Long-running tasks: one row per answered user message. Progress (steps, plan, last saved message = checkpoint)
+-- survives restarts; queued/interrupted tasks are resumed automatically with backoff.
+CREATE TABLE IF NOT EXISTS tasks (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  chat_id uuid NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  user_message_id uuid NOT NULL,
+  status text NOT NULL DEFAULT 'running',
+  steps int NOT NULL DEFAULT 0,
+  segments int NOT NULL DEFAULT 1,
+  attempts int NOT NULL DEFAULT 0,
+  plan jsonb NOT NULL DEFAULT '[]'::jsonb,
+  checkpoint_seq bigint,
+  next_retry_at timestamptz,
+  last_error text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS tasks_chat ON tasks(chat_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS tasks_due ON tasks(status, next_retry_at) WHERE status IN ('queued', 'interrupted');

@@ -3,7 +3,8 @@ import { getSettings } from '../lib/settings.js';
 import { connOf, listProviders, markFailed, recordUsage, saveRateLimit, setCooldown, type ProviderRow } from './store.js';
 import { ProviderError, type ChatRequest, type StreamEvent } from './types.js';
 import { needsAutoTest, testProvider } from './tester.js';
-import { budgetState, BudgetError, isFree, isPremium } from './budget.js';
+import { budgetState, BudgetError, estimateChatUsd, isFree, isPremium, wouldExceed } from './budget.js';
+import { contextTokensOf, fitToContext, lacksVision, requestChars } from './context.js';
 
 /** Lightweight task classifier used for model selection. Runs locally, no AI call. */
 export function classifyTask(text: string, hasImages: boolean): TaskKind {
@@ -231,12 +232,21 @@ export async function* routeStream(userId: string, task: TaskKind, req: Omit<Cha
     let longest = 0;
     for (const model of choice.models) {
       if (modelCooling(p, model) && model !== choice.models[0]) continue; // e.g. same tier just ran out of quota
+      if (task === 'vision' && lacksVision(p, model)) { yield { type: 'fallback', from: `${p.label}/${model}`, reason: 'model cannot see images' }; continue; }
+      // Long chats: keep the newest messages that fit this model's context window.
+      const fitted = fitToContext(req.messages, contextTokensOf(p.kind, model), req.maxTokens ?? 4096, req.system.length + JSON.stringify(req.tools ?? []).length);
+      const callReq = { ...req, messages: fitted.messages, system: fitted.dropped ? `${req.system}\n\n[Note: ${fitted.dropped} older messages of this chat were left out to fit this model's memory. Ask the user if you need something from earlier.]` : req.system };
+      // Budget mode: estimate the cost BEFORE a paid call and skip it if it would cross the monthly cap.
+      if (budget.enabled && !isFree(p, model)) {
+        const est = estimateChatUsd(p, model, requestChars(callReq), req.maxTokens ?? 4096);
+        if (wouldExceed(budget, est)) { budgetBlocked = true; all429 = false; yield { type: 'fallback', from: `${p.label}/${model}`, reason: 'would go over the monthly budget' }; continue; }
+      }
       attempted?.push(`${p.label}/${model}`);
       let produced = false;
       let input = 0, output = 0;
       try {
         yield { type: 'route', providerId: p.id, providerKind: p.kind, providerLabel: p.label, model };
-        for await (const ev of adapterFor(p.kind).stream(connOf(p), { ...req, model })) {
+        for await (const ev of adapterFor(p.kind).stream(connOf(p), { ...callReq, model })) {
           if (ev.type === 'ratelimit') { await saveRateLimit(p, ev.info); continue; }
           if (ev.type === 'usage') { input = ev.input; output = ev.output; continue; }
           if (ev.type === 'text' || ev.type === 'tool_call') produced = true;

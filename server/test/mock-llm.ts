@@ -16,9 +16,12 @@ function decide(system: string, lastUser: string, lastToolResult: string | null,
     if (lastToolResult === null) return { tool: { name: 'run_javascript', args: { code: 'console.log(6*7)' } } };
     return { text: `agent report: sandbox printed ${lastToolResult.match(/stdout:\n(.*)/)?.[1] ?? '?'}` };
   }
+  if (lastToolResult !== null && lastUser.toLowerCase().includes('loop forever')) return { tool: { name: 'list_files', args: {} } };
   if (lastToolResult !== null) return { text: `MOCK final. Tool said: ${lastToolResult.slice(0, 300)}` };
   const t = lastUser.toLowerCase();
   if (t.includes('connection test') || t.includes('single word ok')) return { text: 'OK' };
+  if (t.includes('plan task')) return { tool: { name: 'update_plan', args: { steps: [{ title: 'Read the brief', status: 'done' }, { title: 'Write the answer', status: 'in_progress' }] } } };
+  if (t.includes('loop forever')) return { tool: { name: 'list_files', args: {} } };
   if (t.includes('compute')) return { tool: { name: 'run_javascript', args: { code: 'console.log(21*2)' } } };
   if (t.includes('remember')) return { tool: { name: 'remember', args: { fact: 'User likes purple' } } };
   if (t.includes('use mcp')) return { tool: { name: toolNames.find((n) => n.endsWith('echo_upper'))!, args: { text: 'hello mcp' } } };

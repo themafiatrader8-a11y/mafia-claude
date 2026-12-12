@@ -20,6 +20,8 @@ const DDG_HTML = `<html><body>
 
 let ddgMode: 'ok' | 'blocked' = 'ok';
 let pollCalls: { auth?: string; url: string }[] = [];
+let paidImageCalls = 0;
+let mockBase = '';
 let mock: http.Server;
 let app: Awaited<ReturnType<typeof startApp>>;
 let alice: Client, bob: Client;
@@ -48,10 +50,12 @@ beforeAll(async () => {
       res.setHeader('content-type', 'image/jpeg');
       return res.end(PNG);
     }
+    if (u.pathname === '/v1/images/generations') { paidImageCalls++; res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({ data: [{ b64_json: PNG.toString('base64') }] })); }
     res.statusCode = 404; res.end();
   }).listen(0);
   await new Promise((r) => mock.once('listening', r));
   const base = `http://127.0.0.1:${(mock.address() as AddressInfo).port}`;
+  mockBase = base;
   process.env.FREE_DDG_URL = `${base}/ddg`;
   process.env.FREE_WIKI_URL = `${base}/w/api.php`;
   process.env.POLLINATIONS_URL = base;
@@ -124,6 +128,29 @@ describe('free images (Pollinations free key)', () => {
     const dl = await alice.req('GET', `/files/${f.id}/download`, undefined, { raw: true });
     expect(Buffer.from(await dl.arrayBuffer()).equals(PNG)).toBe(true);
     expect((await bob.req('GET', `/files/${f.id}/download`, undefined, { raw: true })).status).toBe(404);
+  });
+  it('never pays for OpenAI when the free image already worked; paid images count in the budget and stop at the cap', async () => {
+    const ctx = await ctxFor(alice);
+    await alice.put('/settings', { pollinationsKey: 'sk_free_ok' });
+    await pool.query(`INSERT INTO providers(user_id, kind, label, base_url, status) VALUES ($1,'openai','OpenAI',$2,'working')`, [ctx.userId, `${mockBase}/v1`]);
+    paidImageCalls = 0;
+    expect((await generateImage.run({ prompt: 'free one' }, ctx)).isError).toBeFalsy();
+    expect(paidImageCalls).toBe(0);
+    // Free key rejected: the paid OpenAI image is used and recorded in the ledger.
+    await alice.put('/settings', { pollinationsKey: 'sk_wrong' });
+    expect((await generateImage.run({ prompt: 'paid one' }, ctx)).isError).toBeFalsy();
+    expect(paidImageCalls).toBe(1);
+    const led = (await alice.get('/providers/budget/ledger')).body.rows;
+    expect(led[0]).toMatchObject({ provider: 'openai', model: 'gpt-image-1' });
+    expect(led[0].costUsd).toBeGreaterThan(0);
+    // Budget nearly used: the paid image is skipped, with an honest reason, and nothing is called.
+    await alice.put('/settings', { budget: { monthlyInr: 1 } });
+    const r = await generateImage.run({ prompt: 'too expensive' }, ctx);
+    expect(r.isError).toBe(true);
+    expect(r.content).toMatch(/OpenAI image skipped: .*budget/);
+    expect(paidImageCalls).toBe(1);
+    await alice.put('/settings', { budget: { monthlyInr: 159 } });
+    await pool.query(`DELETE FROM providers WHERE user_id=$1 AND kind='openai'`, [ctx.userId]);
   });
   it('reports a rejected key plainly', async () => {
     expect((await alice.put('/settings', { pollinationsKey: 'sk_wrong' })).status).toBe(200);

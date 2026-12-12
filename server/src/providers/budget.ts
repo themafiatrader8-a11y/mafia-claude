@@ -1,4 +1,4 @@
-import { one } from '../db/pool.js';
+import { one, q } from '../db/pool.js';
 import { getSettings } from '../lib/settings.js';
 import type { ProviderRow } from './store.js';
 
@@ -72,4 +72,58 @@ export class BudgetError extends Error {
   constructor(s: BudgetState) {
     super(`Your monthly AI budget of ${inr(s.monthlyInr)} is used up (about ${inr(s.spentInr)} spent, estimate). Paid AIs are paused until ${s.resetsOn}, and the free AIs couldn't answer right now. Tap Retry in a few minutes, add another free key, or raise the budget in Settings → AI Providers.`);
   }
+}
+
+// ------------------------------------------------------------------ estimates BEFORE a paid call
+
+/** Rough token count of text (≈4 characters per token; errs a little high for Hinglish/code). */
+export function approxTokens(chars: number): number { return Math.ceil(chars / 3.5); }
+
+/**
+ * Worst-case cost of one chat call before it starts: full input + a capped output allowance.
+ * Output is capped at 4k tokens for the estimate (most replies are far shorter; the real cost is recorded after).
+ */
+export function estimateChatUsd(p: Pick<ProviderRow, 'kind' | 'models'>, model: string, inputChars: number, maxOut: number): number {
+  return costUsd(p, model, approxTokens(inputChars), Math.min(maxOut, 4096));
+}
+
+/** True when spending `usd` now would push this month over the cap. */
+export function wouldExceed(s: BudgetState, usd: number): boolean {
+  return s.enabled && usd > 0 && s.spentUsd + usd > s.monthlyInr / s.usdInr;
+}
+
+/**
+ * Paid media (images, AI video) list prices, USD. Estimates on the safe (high) side; the provider's bill is the truth.
+ * gpt-image-1 at default quality can be "high" (~$0.17 for 1024²); Gemini image ~$0.04; Veo per second of video.
+ */
+export const MEDIA_PRICES = {
+  openaiImage: 0.17,
+  geminiImage: 0.04,
+  veoPerSecond: (model: string) => (/fast/.test(model) ? 0.15 : /lite/.test(model) ? 0.08 : 0.4),
+  veoSeconds: 8,
+};
+
+/** Records a paid non-chat call (image, video…) in the same ledger the budget reads. */
+export async function recordPaidSpend(userId: string, kind: string, model: string, usd: number, ok: boolean, error?: string): Promise<void> {
+  await one(`INSERT INTO usage_events(user_id, provider_kind, model, ok, error, cost_usd) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
+    [userId, kind, model, ok, error?.slice(0, 500) ?? null, ok ? usd : 0]);
+}
+
+/** Null when the paid call may go ahead; otherwise a plain sentence why not. */
+export async function paidCallBlocked(userId: string, usd: number, what: string): Promise<string | null> {
+  const s = await budgetState(userId);
+  if (!s.enabled) return null;
+  if (s.over) return `${what} skipped: your monthly AI budget of ${inr(s.monthlyInr)} is used up (resets ${s.resetsOn}).`;
+  if (wouldExceed(s, usd)) return `${what} skipped: it would cost about ${inr(usd * s.usdInr)} and only ${inr(s.left)} of your ${inr(s.monthlyInr)} monthly budget is left. Raise the budget in Settings → AI Providers if you want to allow it.`;
+  return null;
+}
+
+export interface LedgerRow { at: string; provider: string | null; model: string | null; inputTokens: number; outputTokens: number; costUsd: number; costInr: number }
+
+/** This month's paid calls (cost > 0), newest first. */
+export async function spendLedger(userId: string, limit = 200): Promise<{ state: BudgetState; rows: LedgerRow[] }> {
+  const state = await budgetState(userId);
+  const rows = await q<any>(`SELECT created_at, provider_kind, model, input_tokens, output_tokens, cost_usd FROM usage_events
+    WHERE user_id=$1 AND cost_usd > 0 AND created_at >= date_trunc('month', now()) ORDER BY created_at DESC LIMIT $2`, [userId, limit]);
+  return { state, rows: rows.map((r) => ({ at: r.created_at, provider: r.provider_kind, model: r.model, inputTokens: r.input_tokens, outputTokens: r.output_tokens, costUsd: r.cost_usd, costInr: r.cost_usd * state.usdInr })) };
 }
