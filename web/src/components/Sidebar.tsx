@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { api, type ChatSummary } from '../api';
 import { go } from '../router';
 import { Crown } from './Brand';
-import { IconChat, IconChevron, IconDots, IconFolder, IconHistory, IconPlusChat, IconSettings, IconX } from './Icons';
+import { IconChat, IconChevron, IconDots, IconFolder, IconHistory, IconPlusChat, IconSettings, IconTool, IconX } from './Icons';
 
 export function Sidebar({ chats, active, onChanged, onClose }: { chats: ChatSummary[]; active: string[]; onChanged: () => void; onClose: () => void }) {
   const [histOpen, setHistOpen] = useState(true);
@@ -33,7 +33,8 @@ export function Sidebar({ chats, active, onChanged, onClose }: { chats: ChatSumm
         <button className={`nav-item primary ${isNew ? 'active' : ''}`} onClick={() => go('/')}><IconPlusChat /> New Chat</button>
         <button className={`nav-item ${active[0] === 'chats' ? 'active' : ''}`} onClick={() => go('/chats')}><IconChat /> Chats</button>
         <button className={`nav-item ${active[0] === 'projects' ? 'active' : ''}`} onClick={() => go('/projects')}><IconFolder /> Projects</button>
-        <button className={`nav-item ${active[0] === 'settings' ? 'active' : ''}`} onClick={() => go('/settings/providers')}><IconSettings /> Settings</button>
+        <button className={`nav-item ${active[0] === 'settings' && active[1] === 'connectors' ? 'active' : ''}`} onClick={() => go('/settings/connectors')}><IconTool /> Connectors</button>
+        <button className={`nav-item ${active[0] === 'settings' && active[1] !== 'connectors' ? 'active' : ''}`} onClick={() => go('/settings/providers')}><IconSettings /> Settings</button>
       </nav>
       <div className="side-divider" />
       <button className="hist-head" onClick={() => setHistOpen(!histOpen)} aria-expanded={histOpen}>

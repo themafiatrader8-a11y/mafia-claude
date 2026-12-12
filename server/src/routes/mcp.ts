@@ -10,6 +10,7 @@ import { buildConnection, getCatalogEntry, searchCatalog } from '../mcp/catalog.
 import { BUILTIN_TOOLS } from '../tools/registry.js';
 import { finishSignIn, hasPendingCode, hasStaticClient, hasTokens, parkCode, redirectUrlFor, rowForState, setStaticClient, signOut, startSignIn } from '../mcp/oauth.js';
 import { getPopular, NOT_AVAILABLE, POPULAR } from '../mcp/popular.js';
+import { marketplace } from '../mcp/marketplace.js';
 import type { Request, Response } from 'express';
 
 export const mcpRouter = Router();
@@ -85,6 +86,12 @@ mcpRouter.post('/catalog/add', async (req, res) => {
 });
 
 // ---------- Popular connectors (Claude-style directory) ----------
+/** Browse Connectors: directory + your own servers + unavailable ones, each with its real status labels and real counts. */
+mcpRouter.get('/marketplace', async (req, res) => {
+  const { entries, counts } = await marketplace(req.user!.id);
+  res.json({ redirectUrl: redirectUrlFor(req), categories: [...new Set(entries.filter((e) => e.source !== 'unavailable').map((e) => e.category))].sort(), entries, counts });
+});
+
 mcpRouter.get('/popular', async (req, res) => {
   const mine = await listServers(req.user!.id);
   const byKey = new Map(mine.filter((s) => s.registry_name?.startsWith('popular:')).map((s) => [s.registry_name!.slice(8), s]));

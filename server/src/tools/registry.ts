@@ -1,4 +1,5 @@
 import type { z } from 'zod';
+import { Ajv } from 'ajv';
 import { getSettings } from '../lib/settings.js';
 import { callMcpTool, listServers, mcpToolName, type McpServerRow } from '../mcp/manager.js';
 import { audit } from '../lib/audit.js';
@@ -34,6 +35,26 @@ function zodValidate(schema: z.ZodTypeAny) {
   return (args: unknown) => {
     const r = schema.safeParse(args);
     return r.success ? { ok: true as const, value: r.data } : { ok: false as const, error: r.error.issues.map((i) => `${i.path.join('.') || 'input'}: ${i.message}`).join('; ') };
+  };
+}
+
+const ajv = new Ajv({ allErrors: false, strict: false, coerceTypes: false, useDefaults: true, validateSchema: false });
+const compiled = new Map<string, ReturnType<typeof ajv.compile> | null>();
+
+/**
+ * Validates connector tool input against the tool's own JSON schema before anything is sent to the service.
+ * A schema the validator cannot compile falls back to the basic check (object + required keys).
+ */
+function schemaValidate(cacheKey: string, schema: any) {
+  const loose = looseValidate(schema);
+  return (args: unknown) => {
+    const base = loose(args);
+    if (!base.ok) return base;
+    if (!compiled.has(cacheKey)) { try { compiled.set(cacheKey, ajv.compile(schema)); } catch { compiled.set(cacheKey, null); } }
+    const v = compiled.get(cacheKey);
+    if (!v) return base;
+    if (v(args)) return { ok: true as const, value: args };
+    return { ok: false as const, error: (v.errors ?? []).slice(0, 3).map((e) => `${e.instancePath || 'input'} ${e.message}`).join('; ') };
   };
 }
 
@@ -107,7 +128,7 @@ function mcpResolved(s: McpServerRow, t: McpServerRow['tools'][number]): Resolve
     description: `[Connector "${s.name}" · ${s.category}] ${t.description}`.slice(0, 1024),
     schema: t.inputSchema?.type === 'object' ? t.inputSchema : { type: 'object', properties: {} },
     permission: confirm ? 'confirm' : 'auto', needsConfirm: () => false,
-    validate: looseValidate(t.inputSchema),
+    validate: schemaValidate(`${s.id}:${t.name}:${s.last_tested_at ?? ''}`, t.inputSchema?.type === 'object' ? t.inputSchema : { type: 'object' }),
     execute: async (args, ctx) => {
       await audit(ctx.userId, 'mcp.call', { server: s.id, tool: t.name });
       const r = await callMcpTool(s, t.name, args, ctx.signal);

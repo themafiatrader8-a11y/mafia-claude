@@ -411,3 +411,14 @@ code.copy { cursor: pointer; overflow-wrap: anywhere; padding: 2px 6px; border-r
 .ledger-table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
 .ledger-table th, .ledger-table td { text-align: left; padding: 4px 6px; border-bottom: 1px solid rgba(255,255,255,.08); }
 @media (max-width: 860px) { .taskbar { margin-left: 0; } }
+
+/* Browse connectors */
+.browse .search-input { width: 100%; margin: 6px 0 10px; }
+.browse .cats { margin-top: 6px; }
+.pill.small { font-size: 12px; padding: 3px 10px; }
+.pop-card.as-button { text-align: left; cursor: pointer; color: inherit; font: inherit; }
+.pop-card .labels { gap: 4px; flex-wrap: wrap; }
+.stages { list-style: none; padding: 0; margin: 6px 0; display: flex; flex-direction: column; gap: 3px; }
+.row-end.wrap { flex-wrap: wrap; }
+.manage-all { margin: 10px 0; }
+.browse .row-gap { flex-wrap: wrap; }
