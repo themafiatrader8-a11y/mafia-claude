@@ -136,6 +136,8 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS mcp_user ON mcp_servers(user_id);
+-- Set when a connector was added from the MCP Registry catalog.
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS registry_name text;
 
 CREATE TABLE IF NOT EXISTS audit_log (
   id bigserial PRIMARY KEY,
