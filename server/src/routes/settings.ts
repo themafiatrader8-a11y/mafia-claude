@@ -27,7 +27,7 @@ const Put = z.object({
   search: z.object({ provider: z.enum(['tavily', 'brave', 'searxng']).nullable(), baseUrl: z.string().url().max(300).optional().or(z.literal('')) }).optional(),
   searchKey: z.string().trim().max(300).optional(),
   permissions: z.record(z.string().max(80), z.enum(['auto', 'confirm', 'off'])).optional(),
-  routing: z.object({ fallback: z.boolean().optional(), preferLocal: z.boolean().optional() }).optional(),
+  routing: z.object({ fallback: z.boolean().optional(), preferLocal: z.boolean().optional(), preferFree: z.boolean().optional() }).optional(),
   memoryEnabled: z.boolean().optional(),
 });
 

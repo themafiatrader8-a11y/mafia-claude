@@ -27,6 +27,9 @@ function decide(system: string, lastUser: string, lastToolResult: string | null,
   const rf = t.match(/readfile ([0-9a-f-]{36})/);
   if (rf) return { tool: { name: 'read_file', args: { file_id: rf[1] } } };
   if (t.includes('make file')) return { tool: { name: 'create_file', args: { filename: 'notes.md', content: '# Notes\nhello' } } };
+  if (t.includes('speak this')) return { tool: { name: 'text_to_speech', args: { text: 'Namaste bhai', voice: 'Puck' } } };
+  if (t.includes('draw a crown')) return { tool: { name: 'generate_image', args: { prompt: 'a golden crown on purple' } } };
+  if (t.includes('make a video')) return { tool: { name: 'generate_video', args: { prompt: 'a golden crown spinning', aspect_ratio: '9:16' } } };
   if (t.includes('slow')) return { text: 'slow-chunk ', chunks: 40, delayMs: 100 };
   const flags = [system.includes('PROJECT-SECRET-WORD') ? 'project-instructions-seen' : '', system.includes('User likes purple') ? 'memory-seen' : ''].filter(Boolean).join(',');
   return { text: `MOCK REPLY to: ${lastUser.slice(0, 100)}${flags ? ` [${flags}]` : ''}` };
@@ -36,11 +39,30 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export async function startMockLLM() {
   const seen: Seen[] = [];
+  let chatgptRefreshes = 0;
+  let chatgptNonce = '';
   const server = http.createServer(async (req, res) => {
     let raw = '';
     for await (const c of req) raw += c;
-    const body = raw ? JSON.parse(raw) : {};
-    const url = req.url ?? '';
+    let body: any = {};
+    if (raw) { try { body = JSON.parse(raw); } catch { body = Object.fromEntries(new URLSearchParams(raw)); } }
+    let url = req.url ?? '';
+    // Gemini key with free-tier quotas: Pro models answer 429 "limit: 0"; in /gemini-dead every model does.
+    const quota = url.match(/^\/(gemini-quota|gemini-dead)(\/.*)$/);
+    if (quota) {
+      if (quota[2].startsWith('/v1beta/models?')) {
+        const names = ['gemini-pro-latest', 'gemini-2.5-pro', 'gemini-2.0-flash', 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'text-embedding-004'];
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ models: names.map((n) => ({ name: `models/${n}`, supportedGenerationMethods: ['generateContent'] })) }));
+        return;
+      }
+      if (quota[1] === 'gemini-dead' || /-pro/.test(quota[2])) {
+        res.writeHead(429, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'You exceeded your current quota, please check your plan and billing details. * Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 0' } }));
+        return;
+      }
+      url = `/gemini${quota[2]}`;
+    }
     seen.push({ path: url, body });
 
     if (url.startsWith('/bad-key/')) { res.writeHead(401, { 'content-type': 'application/json' }); res.end('{"error":{"message":"invalid api key"}}'); return; }
@@ -126,6 +148,38 @@ export async function startMockLLM() {
       return;
     }
 
+    // ---------------- Gemini media (TEST-ONLY): TTS, image, transcription, Veo video
+    if (url.startsWith('/gemini/') && url.includes(':generateContent')) {
+      const model = decodeURIComponent(url.split('/models/')[1].split(':')[0]);
+      const ok = (parts: any[]) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ candidates: [{ content: { role: 'model', parts } }] })); };
+      if (/tts/.test(model)) {
+        if (body.generationConfig?.responseModalities?.[0] !== 'AUDIO') { res.writeHead(400); res.end('{"error":{"message":"bad tts request"}}'); return; }
+        ok([{ inlineData: { mimeType: 'audio/L16;codec=pcm;rate=24000', data: Buffer.alloc(4800).toString('base64') } }]); return;
+      }
+      if (/image/.test(model)) {
+        const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+        ok([{ text: 'Here is the image' }, { inlineData: { mimeType: 'image/png', data: png } }]); return;
+      }
+      const audio = body.contents?.[0]?.parts?.find((p: any) => p.inlineData);
+      ok([{ text: audio ? `MOCK TRANSCRIPT (${audio.inlineData.mimeType}, ${Buffer.from(audio.inlineData.data, 'base64').length} bytes)` : 'no audio' }]);
+      return;
+    }
+    if (url.startsWith('/gemini/') && url.includes(':predictLongRunning')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      const prompt = body.instances?.[0]?.prompt ?? '';
+      res.end(JSON.stringify({ name: 'operations/vid-op-1', done: false, metadata: { prompt } }));
+      return;
+    }
+    if (url === '/gemini/v1beta/operations/vid-op-1') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ name: 'operations/vid-op-1', done: true, response: { generateVideoResponse: { generatedSamples: [{ video: { uri: `http://${req.headers.host}/gemini/v1beta/files/vid1:download?alt=media` } }] } } }));
+      return;
+    }
+    if (url.startsWith('/gemini/v1beta/files/vid1:download')) {
+      if (req.headers['x-goog-api-key'] !== 'g-key') { res.writeHead(403); res.end(); return; }
+      res.writeHead(200, { 'content-type': 'video/mp4' }); res.end(Buffer.from('MOCK-MP4-BYTES')); return;
+    }
+
     // ---------------- Gemini style
     if (url.startsWith('/gemini/')) {
       if (url.startsWith('/gemini/v1beta/models?')) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ models: [{ name: 'models/gemini-mock-flash', supportedGenerationMethods: ['generateContent'] }] })); return; }
@@ -146,9 +200,40 @@ export async function startMockLLM() {
       res.end();
       return;
     }
+    // ---------------- Sign in with ChatGPT (TEST-ONLY mock of auth.openai.com + api.openai.com/v1 token sharing)
+    if (url === '/chatgpt-auth/api/accounts/oauth/token') {
+      const json = (code: number, o: any) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
+      const idToken = (aud: string) => `x.${Buffer.from(JSON.stringify({ aud, email: 'plus@example.com', nonce: chatgptNonce, exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url')}.sig`;
+      if (body.grant_type === 'authorization_code') {
+        if (body.code !== 'good-code' || !body.code_verifier || body.redirect_uri !== 'http://127.0.0.1:1455/auth/callback' || body.client_id !== 'oaiapp_mock') return json(400, { error: 'invalid_grant' });
+        return json(200, { access_token: 'cg-access-1', refresh_token: 'cg-refresh-1', expires_in: 1, scope: 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct', id_token: idToken(body.client_id) });
+      }
+      if (body.grant_type === 'refresh_token') {
+        chatgptRefreshes++;
+        if (body.refresh_token !== `cg-refresh-${chatgptRefreshes}`) return json(400, { error: 'refresh_token_reused' });
+        return json(200, { access_token: `cg-access-${chatgptRefreshes + 1}`, refresh_token: `cg-refresh-${chatgptRefreshes + 1}`, expires_in: 3600 });
+      }
+      return json(400, { error: 'unsupported_grant_type' });
+    }
+    if (url.startsWith('/chatgpt-api/')) {
+      if (!/^Bearer cg-access-\d+$/.test(String(req.headers.authorization)) || req.headers.authorization === 'Bearer cg-access-1') { res.writeHead(401); res.end('{"error":{"message":"token expired"}}'); return; }
+      if (url === '/chatgpt-api/models') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ data: [{ slug: 'gpt-mock-sol', display_name: 'Mock Sol', visibility: 'list' }, { slug: 'gpt-hidden', visibility: 'hide' }] })); return; }
+      if (url === '/chatgpt-api/responses') {
+        if (body.store !== false || body.stream !== true || body.tools || body.max_output_tokens) { res.writeHead(400); res.end('{"error":{"message":"unsupported field"}}'); return; }
+        const lastUser = [...body.input].reverse().find((m: any) => m.role === 'user')?.content?.map((c: any) => c.text ?? '').join(' ') ?? '';
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        const send = (o: any) => res.write(`event: ${o.type}\ndata: ${JSON.stringify(o)}\n\n`);
+        if (lastUser.includes('over limit')) { send({ type: 'response.failed', response: { error: { code: 'subscription_sharing_usage_limit_exceeded', message: 'limit' } } }); res.end(); return; }
+        const d = decide(body.instructions ?? '', lastUser, null, []);
+        send({ type: 'response.output_text.delta', delta: d.text!.slice(0, 3) });
+        send({ type: 'response.output_text.delta', delta: d.text!.slice(3) });
+        send({ type: 'response.completed', response: { usage: { input_tokens: 9, output_tokens: 4 } } });
+        res.end(); return;
+      }
+    }
     res.writeHead(404); res.end();
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   const port = (server.address() as AddressInfo).port;
-  return { base: `http://127.0.0.1:${port}`, seen, close: () => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }) };
+  return { base: `http://127.0.0.1:${port}`, seen, setChatgptNonce: (n: string) => { chatgptNonce = n; }, close: () => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }) };
 }

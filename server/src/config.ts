@@ -34,9 +34,14 @@ export const config = {
   sessionDays: Number(process.env.SESSION_DAYS ?? 30),
   maxUploadMb: Number(process.env.MAX_UPLOAD_MB ?? 25),
   allowPrivateFetch: process.env.ALLOW_PRIVATE_FETCH === '1',
+  /** Chat messages per user per minute (protects your provider quota and the server). */
+  sendLimitPerMin: Number(process.env.SEND_LIMIT_PER_MIN ?? 30),
   allowRegistration: process.env.ALLOW_REGISTRATION !== '0',
   maxAgentSteps: Number(process.env.MAX_AGENT_STEPS ?? 12),
   trustProxy: process.env.TRUST_PROXY === '1',
   /** Secure cookies need HTTPS. Set COOKIE_SECURE=0 only for plain-HTTP setups on a trusted local network. */
+  /** Sign in with ChatGPT endpoints (overridable only so tests can point them at a local mock). */
+  chatgptAuthBase: (process.env.CHATGPT_AUTH_BASE ?? 'https://auth.openai.com').replace(/\/+$/, ''),
+  chatgptApiBase: (process.env.CHATGPT_API_BASE ?? 'https://api.openai.com/v1').replace(/\/+$/, ''),
   cookieSecure: process.env.COOKIE_SECURE ? process.env.COOKIE_SECURE === '1' : isProd,
 };
