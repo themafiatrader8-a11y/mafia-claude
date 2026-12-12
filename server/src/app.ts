@@ -13,7 +13,7 @@ import { projectsRouter } from './routes/projects.js';
 import { filesRouter } from './routes/files.js';
 import { memoryRouter } from './routes/memory.js';
 import { providersRouter } from './routes/providers.js';
-import { mcpRouter } from './routes/mcp.js';
+import { mcpOAuthCallback, mcpRouter } from './routes/mcp.js';
 import { settingsRouter } from './routes/settings.js';
 import { pool } from './db/pool.js';
 
@@ -59,6 +59,7 @@ export function createApp() {
   api.use('/files', requireUser, filesRouter);
   api.use('/memory', requireUser, memoryRouter);
   api.use('/providers', requireUser, providersRouter);
+  api.get('/mcp/oauth/callback', mcpOAuthCallback);
   api.use('/mcp', requireUser, mcpRouter);
   api.use('/settings', requireUser, settingsRouter);
   api.use((_req, _res, next) => next(new HttpError(404, 'Not found')));

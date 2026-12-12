@@ -140,6 +140,13 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
 CREATE INDEX IF NOT EXISTS mcp_user ON mcp_servers(user_id);
 -- Set when a connector was added from the MCP Registry catalog.
 ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS registry_name text;
+-- OAuth sign-in connectors: 'none' (URL / key headers) or 'oauth'. oauth_enc holds the encrypted
+-- client registration, tokens and PKCE verifier; the state is stored hashed and is single use.
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS auth_type text NOT NULL DEFAULT 'none';
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS oauth_enc text;
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS oauth_state_hash text;
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS oauth_state_expires timestamptz;
+CREATE INDEX IF NOT EXISTS mcp_oauth_state ON mcp_servers(oauth_state_hash) WHERE oauth_state_hash IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS audit_log (
   id bigserial PRIMARY KEY,

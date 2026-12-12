@@ -75,7 +75,11 @@ public class MainActivity extends Activity {
         setContentView(root);
         serverUrl = prefs().getString(KEY_SERVER, null);
         if (serverUrl == null) showSetup(null, null);
-        else showWeb();
+        else {
+            showWeb();
+            Uri data = getIntent() != null ? getIntent().getData() : null;
+            if (data != null && "mafiaclaude".equals(data.getScheme())) web.loadUrl(serverUrl + "/#/settings/connectors");
+        }
     }
 
     private SharedPreferences prefs() {
@@ -267,7 +271,7 @@ public class MainActivity extends Activity {
         s.setAllowFileAccess(false);
         s.setAllowContentAccess(true);
         s.setSupportMultipleWindows(false);
-        s.setUserAgentString(s.getUserAgentString() + " MafiaClaudeAndroid/0.1.0");
+        s.setUserAgentString(s.getUserAgentString() + " MafiaClaudeAndroid/0.2.0");
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -503,6 +507,18 @@ public class MainActivity extends Activity {
             web.stopLoading();
             web.destroy();
             web = null;
+        }
+    }
+
+    /** Back from a connector sign-in in the browser: open Connectors, which finishes the sign-in. */
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        Uri data = intent.getData();
+        if (data != null && "mafiaclaude".equals(data.getScheme()) && serverUrl != null) {
+            if (web == null) showWeb();
+            web.loadUrl(serverUrl + "/#/settings/connectors");
         }
     }
 

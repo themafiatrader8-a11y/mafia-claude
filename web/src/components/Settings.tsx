@@ -3,6 +3,7 @@ import { api, type User } from '../api';
 import { go } from '../router';
 import { IconTrash } from './Icons';
 import { ConnectorCatalog, ToolTotals } from './ConnectorCatalog';
+import { openSignIn, PopularConnectors } from './PopularConnectors';
 
 const TABS: [string, string][] = [
   ['providers', 'AI Providers'], ['free', 'Free tools'], ['search', 'Web search'], ['connectors', 'Connectors (MCP)'], ['tools', 'Tools & permissions'],
@@ -29,7 +30,7 @@ export function SettingsPage({ tab, user }: { tab: string; user: User }) {
 }
 
 export function Status({ s }: { s: string }) {
-  const map: Record<string, [string, string]> = { working: ['Working', 'ok'], failed: ['Failed', 'bad'], not_tested: ['Not tested', 'idle'], disabled: ['Disabled', 'idle'], not_connected: ['Not connected', 'idle'], partial: ['Partially working', 'warn'] };
+  const map: Record<string, [string, string]> = { working: ['Working', 'ok'], failed: ['Failed', 'bad'], not_tested: ['Not tested', 'idle'], disabled: ['Disabled', 'idle'], not_connected: ['Not connected', 'idle'], partial: ['Partially working', 'warn'], needs_login: ['Needs sign-in', 'warn'] };
   const [label, cls] = map[s] ?? [s, 'idle'];
   return <span className={`status ${cls}`}>{label}</span>;
 }
@@ -352,44 +353,57 @@ function Search() {
 
 function Connectors() {
   const [data, setData] = useState<any>(null);
-  const [form, setForm] = useState({ name: '', url: '', category: 'productivity', bearerToken: '', permission: 'smart' });
+  const [form, setForm] = useState({ name: '', url: '', category: 'productivity', bearerToken: '', permission: 'smart', auth: 'none' });
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
-  const load = () => api.get('/mcp').then(setData);
-  useEffect(() => { load(); }, []);
+  const load = async () => {
+    const d = await api.get('/mcp');
+    setData(d);
+    // A sign-in finished in another browser (Android opens Chrome): complete it with this session.
+    const pending = d.servers.filter((s: any) => s.pendingSignIn);
+    if (pending.length) {
+      for (const s of pending) await api.post(`/mcp/${s.id}/oauth/finish`).catch(() => {});
+      setData(await api.get('/mcp'));
+    }
+  };
+  useEffect(() => {
+    load();
+    const onVis = () => { if (document.visibilityState === 'visible') load(); };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, []);
   const add = async () => {
     setErr(''); setBusy('add');
-    try { const r = await api.post('/mcp', { ...form, bearerToken: form.bearerToken || undefined }); if (r.server.status === 'failed') setErr(r.server.status_detail); setForm({ ...form, name: '', url: '', bearerToken: '' }); load(); }
-    catch (e: any) { setErr(e.message); } finally { setBusy(null); }
+    try {
+      const r = await api.post('/mcp', { ...form, bearerToken: form.bearerToken || undefined });
+      if (r.authorizeUrl) { openSignIn(r.authorizeUrl); return; }
+      if (r.server.status === 'failed') setErr(r.server.status_detail);
+      setForm({ ...form, name: '', url: '', bearerToken: '' }); load();
+    }
+    catch (e: any) { setErr(e.message); load(); } finally { setBusy(null); }
+  };
+  const signIn = async (id: string) => {
+    setBusy(id); setErr('');
+    try { const r = await api.post(`/mcp/${id}/oauth/start`, {}); if (r.authorizeUrl) { openSignIn(r.authorizeUrl); return; } }
+    catch (e: any) { setErr(e.message); } finally { setBusy(null); load(); }
   };
   const act = async (id: string, path: string, body?: any) => { setBusy(id); try { if (body) await api.patch(`/mcp/${id}`, body); else await api.post(`/mcp/${id}/${path}`); } finally { setBusy(null); load(); } };
   if (!data) return null;
   return (
     <div className="settings-body">
-      <p className="muted">Connect MCP servers (remote, over HTTP) to give the assistant more tools: GitHub, Notion, databases, your own APIs… Their tools are discovered automatically and the assistant uses them when they fit the task. "Smart" asks for approval before any tool that is not read-only.</p>
+      <p className="muted">Connect MCP servers (remote, over HTTP) to give the assistant more tools: Notion, Canva, Jira, Gmail, databases, your own APIs… Their tools are discovered automatically and the assistant uses them when they fit the task. "Smart" asks for approval before any tool that is not read-only.</p>
       {data.totals && <ToolTotals t={data.totals} />}
-      <ConnectorCatalog onAdded={() => load()} />
-      <section className="panel glass">
-        <h3>Add your own MCP server (by URL)</h3>
-        <div className="form-grid">
-          <label>Name<input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Company docs" /></label>
-          <label>Server URL<input value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} placeholder="https://example.com/mcp" /></label>
-          <label>Category<select value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })}>{data.categories.map((c: string) => <option key={c}>{c}</option>)}</select></label>
-          <label>Bearer token (optional)<input type="password" value={form.bearerToken} onChange={(e) => setForm({ ...form, bearerToken: e.target.value })} /></label>
-          <label>Permission<select value={form.permission} onChange={(e) => setForm({ ...form, permission: e.target.value })}>
-            <option value="smart">Smart: ask before write actions</option><option value="confirm">Always ask</option><option value="auto">Never ask</option></select></label>
-        </div>
-        {err && <div className="form-err">{err}</div>}
-        <div className="row-end"><button className="btn primary" disabled={busy === 'add' || !form.name || !form.url} onClick={add}>{busy === 'add' ? 'Connecting…' : 'Add & test'}</button></div>
-      </section>
-      {data.servers.length === 0 && <div className="muted pad">No connectors added.</div>}
+      {data.servers.length > 0 && <h3>Your connectors</h3>}
+      {err && <div className="form-err">{err}</div>}
       {data.servers.map((s: any) => (
         <section key={s.id} className="panel glass">
           <div className="row-between">
-            <div><div className="p-title">{s.name} <Status s={s.enabled ? s.status : 'disabled'} /></div><div className="muted small">{s.url} · {s.category} · {s.hasAuth ? 'auth saved' : 'no auth'}</div></div>
+            <div><div className="p-title">{s.name} <Status s={s.enabled ? s.status : 'disabled'} /></div><div className="muted small">{s.url} · {s.category} · {s.auth_type === 'oauth' ? (s.signedIn ? 'signed in' + (s.ownClient ? ' (own client ID)' : '') : 'sign-in needed') : s.hasAuth ? 'key saved' : 'no key'}</div></div>
             <div className="row-gap">
+              {s.auth_type === 'oauth' && s.status !== 'working' && <button className="btn primary" onClick={() => signIn(s.id)} disabled={busy === s.id}>{busy === s.id ? 'Opening…' : 'Connect'}</button>}
               <button className="btn ghost" onClick={() => act(s.id, 'test')} disabled={busy === s.id}>Test</button>
-              {s.enabled ? <button className="btn ghost" onClick={() => act(s.id, 'disconnect')}>Disconnect</button> : <button className="btn ghost" onClick={() => act(s.id, '', { enabled: true })}>Connect</button>}
+              {s.auth_type === 'oauth' && s.signedIn && <button className="btn ghost" onClick={() => act(s.id, 'oauth/signout')}>Sign out</button>}
+              {s.enabled ? <button className="btn ghost" onClick={() => act(s.id, 'disconnect')}>Turn off</button> : <button className="btn ghost" onClick={() => act(s.id, '', { enabled: true })}>Turn on</button>}
               <button className="icon-btn tiny danger" title="Remove" onClick={async () => { if (confirm(`Remove ${s.name}?`)) { await api.del(`/mcp/${s.id}`); load(); } }}><IconTrash width={16} /></button>
             </div>
           </div>
@@ -399,6 +413,22 @@ function Connectors() {
           {s.tools.length > 0 && <details><summary className="small">{s.tools.length} tools</summary><ul className="tool-list">{s.tools.map((t: any) => <li key={t.name}><b>{t.name}</b>{t.readOnly ? ' · read-only' : ''} — <span className="muted">{t.description}</span></li>)}</ul></details>}
         </section>
       ))}
+      <PopularConnectors onChange={() => load()} />
+      <ConnectorCatalog onAdded={() => load()} />
+      <section className="panel glass">
+        <h3>Add your own MCP server (by URL)</h3>
+        <div className="form-grid">
+          <label>Name<input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Company docs" /></label>
+          <label>Server URL<input value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} placeholder="https://example.com/mcp" /></label>
+          <label>Category<select value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })}>{data.categories.map((c: string) => <option key={c}>{c}</option>)}</select></label>
+          <label>Login<select value={form.auth} onChange={(e) => setForm({ ...form, auth: e.target.value })}>
+            <option value="none">None or bearer token</option><option value="oauth">Sign in with my account (OAuth)</option></select></label>
+          {form.auth === 'none' && <label>Bearer token (optional)<input type="password" value={form.bearerToken} onChange={(e) => setForm({ ...form, bearerToken: e.target.value })} /></label>}
+          <label>Permission<select value={form.permission} onChange={(e) => setForm({ ...form, permission: e.target.value })}>
+            <option value="smart">Smart: ask before write actions</option><option value="confirm">Always ask</option><option value="auto">Never ask</option></select></label>
+        </div>
+        <div className="row-end"><button className="btn primary" disabled={busy === 'add' || !form.name || !form.url} onClick={add}>{busy === 'add' ? 'Connecting…' : form.auth === 'oauth' ? 'Add & sign in' : 'Add & test'}</button></div>
+      </section>
     </div>
   );
 }

@@ -382,6 +382,13 @@ details summary { cursor: pointer; color: var(--muted); }
 .modal { background: #140a22; border: 1px solid var(--line-strong); width: min(560px, 100%); max-height: 90vh; overflow-y: auto; border-radius: var(--radius); padding: 18px; display: flex; flex-direction: column; gap: 10px; }
 .modal a { color: var(--gold); }
 .modal .tiny { overflow-wrap: anywhere; }
+
+/* Popular connectors */
+.pop-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; margin-top: 10px; }
+.pop-card { display: flex; flex-direction: column; gap: 6px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; }
+.pop-card .btn { margin-top: auto; align-self: flex-start; }
+.warn-text { color: #f0c35a; }
+code.copy { cursor: pointer; overflow-wrap: anywhere; padding: 2px 6px; border-radius: 6px; background: rgba(20, 10, 34, .6); }
 .budget .budget-line { margin: 4px 0 8px; }
 .budget-bar { height: 8px; border-radius: 99px; background: rgba(255, 255, 255, .08); overflow: hidden; margin-bottom: 10px; }
 .budget-bar span { display: block; height: 100%; background: linear-gradient(90deg, var(--purple2), var(--gold)); }
