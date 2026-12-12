@@ -70,7 +70,7 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
       case 'tool_progress': setLive((l) => (l[e.callId] ? { ...l, [e.callId]: { ...l[e.callId], notes: [...l[e.callId].notes.slice(-4), e.note] } } : l)); break;
       case 'confirm': setConfirm({ callId: e.callId, tool: e.tool, toolName: e.toolName, args: e.args, reason: e.reason }); break;
       // Provider errors are already shown inside the failed reply; only show other errors (length limit, refusal…) here.
-      case 'error': if (!['provider_error', 'no_provider', 'empty_reply'].includes(e.code)) setError({ text: e.error, code: e.code }); break;
+      case 'error': if (!['provider_error', 'no_provider', 'empty_reply', 'all_limited'].includes(e.code)) setError({ text: e.error, code: e.code }); break;
     }
   }, []);
 
@@ -331,6 +331,11 @@ function AssistantMsg({ m, results, live, route, isLast, busy, onRegenerate }: {
             {m.content.error ?? 'Failed.'}
             {/Settings|API key|provider/i.test(m.content.error ?? '') && <> <a href="#/settings/providers">Open AI Providers</a></>}
             {isLast && !busy && <button className="btn ghost small" onClick={onRegenerate}><IconRefresh width={14} /> Retry</button>}
+          </div>
+        )}
+        {!streaming && (m.meta?.switched ?? []).length > 0 && m.status !== 'error' && (
+          <div className="switched" title="MAFIA CLAUDE switched AI automatically">
+            ⚡ {m.meta.switched.map((x: any) => `${String(x.from).split('/')[0]}: ${x.why}`).filter((v: string, i: number, a: string[]) => a.indexOf(v) === i).join(' · ')} → answered by {m.meta.provider}
           </div>
         )}
         <div className="msg-foot">

@@ -103,6 +103,7 @@ function Providers() {
         {err && <div className="form-err">{err}</div>}
         <div className="row-end"><button className="btn primary" onClick={add} disabled={busy === 'add'}>{busy === 'add' ? 'Adding & testing…' : 'Add & test connection'}</button></div>
       </section>
+      {list.length > 0 && <PoolSummary list={list} />}
       {list.length === 0 && <div className="muted pad">No providers yet. Nothing is connected, so the assistant cannot answer.</div>}
       {list.map((p) => (
         <section key={p.id} className="panel glass provider">
@@ -135,6 +136,24 @@ function Providers() {
   );
 }
 
+/** Honest overview of the AI pool: how many can answer now, which are resting after a limit and until when. */
+function PoolSummary({ list }: { list: any[] }) {
+  const now = Date.now();
+  const working = list.filter((p) => p.enabled && p.status === 'working');
+  const resting = working.filter((p) => p.cooldown_until && new Date(p.cooldown_until).getTime() > now);
+  const ready = working.length - resting.length;
+  return (
+    <section className="panel glass pool">
+      <b>{ready} AI{ready === 1 ? '' : 's'} ready{resting.length ? ` · ${resting.length} resting after a limit` : ''}</b>
+      <span className="muted small">
+        {working.length > 1 ? 'When one reaches its limit, MAFIA CLAUDE switches to the next automatically and shows which one answered.' : 'Add more free keys (another Gemini account, Groq, OpenRouter) so chat can switch when this one reaches its limit.'}
+        {' '}Free keys still have real limits set by each company (requests per minute and per day); MAFIA CLAUDE adds none of its own.
+      </span>
+      {resting.map((p) => <span key={p.id} className="small warn-text">{p.label}: back at {new Date(p.cooldown_until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>)}
+    </section>
+  );
+}
+
 const FREE_KEYS: [string, string, string][] = [
   ['Google Gemini', 'https://aistudio.google.com/apikey', 'Free · best for most people · sign in with Google → “Create API key”'],
   ['Groq', 'https://console.groq.com/keys', 'Free · very fast Llama models'],
@@ -149,13 +168,21 @@ function QuickSetup({ onDone, hasWorking }: { onDone: () => void; hasWorking: bo
   const [cgUrl, setCgUrl] = useState('');
   const [cb, setCb] = useState('');
   const quick = async () => {
-    if (!key.trim()) return;
+    // Several keys can be pasted at once (one per line, or separated by spaces/commas): each is detected, saved and tested.
+    const keys = [...new Set(key.split(/[\s,;]+/).map((k) => k.trim()).filter((k) => k.length >= 8))];
+    if (!keys.length) return;
     setBusy('key'); setMsg(null);
-    try {
-      const r = await api.post('/providers/quick', { apiKey: key.trim() });
-      setMsg(r.ok ? { ok: true, text: `${r.detected} connected ✓ ${r.provider.status_detail ?? ''} — you can chat now.` } : { ok: false, text: `${r.detected}: ${r.error}` });
-      if (r.ok) setKey('');
-    } catch (e: any) { setMsg({ ok: false, text: e.message }); }
+    const lines: string[] = [];
+    let ok = 0;
+    for (const k of keys) {
+      const tail = `…${k.slice(-4)}`;
+      try {
+        const r = await api.post('/providers/quick', { apiKey: k });
+        if (r.ok) { ok++; lines.push(`✓ ${r.provider.label} (${tail}) connected`); } else lines.push(`✗ ${r.detected} (${tail}): ${r.error}`);
+      } catch (e: any) { lines.push(`✗ ${tail}: ${e.message}`); }
+    }
+    setMsg({ ok: ok === keys.length, text: `${lines.join('\n')}${ok ? `\n${ok} of ${keys.length} key${keys.length > 1 ? 's' : ''} working — you can chat now. If one hits its free limit, I switch to the next automatically.` : ''}` });
+    if (ok === keys.length) setKey('');
     setBusy(''); onDone();
   };
   const startCg = async () => {
@@ -196,9 +223,9 @@ function QuickSetup({ onDone, hasWorking }: { onDone: () => void; hasWorking: bo
       </div>
       <div className="qs-block">
         <b>Option 2 · Paste any API key</b>
-        <span className="muted small">Gemini, Groq, OpenRouter, OpenAI or Anthropic. The app detects which one it is, picks a model your key can use, and tests it.</span>
+        <span className="muted small">Gemini, Groq, OpenRouter, OpenAI or Anthropic. The app detects which one it is, picks a model your key can use, and tests it. Add several free keys (Shift+Enter for a new line): when one reaches its free limit, chat moves to the next one by itself. Keys from different accounts give more free use; two Gemini keys in the same Google project share one limit.</span>
         <div className="inline-form">
-          <input type="password" value={key} onChange={(e) => setKey(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && quick()} placeholder="Paste key (AIza…, gsk_…, sk-or-…, sk-…, sk-ant-…)" autoComplete="off" />
+          <textarea className="key-box" rows={key.includes('\n') ? 3 : 1} value={key} onChange={(e) => setKey(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); quick(); } }} placeholder="Paste one or more keys (AIza…, gsk_…, sk-or-…, sk-…, sk-ant-…)" autoComplete="off" spellCheck={false} />
           <button className="btn primary" onClick={quick} disabled={!key.trim() || busy === 'key'}>{busy === 'key' ? 'Testing…' : 'Connect'}</button>
         </div>
         <div className="qs-links">
@@ -206,7 +233,7 @@ function QuickSetup({ onDone, hasWorking }: { onDone: () => void; hasWorking: bo
         </div>
       </div>
       <p className="muted small">Claude account login is not possible: Anthropic does not allow other apps to use a Claude.ai subscription. For Claude, use an Anthropic API key (Option 2).</p>
-      {msg && <div className={msg.ok ? 'small ok-text' : 'form-err'}>{msg.text}</div>}
+      {msg && <div className={`${msg.ok ? 'small ok-text' : 'form-err'} pre-line`}>{msg.text}</div>}
     </section>
   );
 }

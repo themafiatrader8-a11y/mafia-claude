@@ -289,6 +289,37 @@ describe('routing', () => {
     await pool.query('DELETE FROM providers WHERE id=$1', [broken.id]);
   });
 
+  it('free pool: switches to the next AI on a limit, shows who answered, and explains honestly when all are limited', async () => {
+    const carol = new Client(app.base);
+    expect((await carol.post('/auth/register', { email: 'carol-pool@example.com', password: 'carol-password-1' })).status).toBe(201);
+    const add = async (label: string, path: string, model: string, priority: number) => {
+      const pr = (await carol.post('/providers', { kind: 'openai_compatible', label, baseUrl: `${llm.base}/${path}/v1`, priority })).body.provider;
+      await pool.query(`UPDATE providers SET status='working', models=$2 WHERE id=$1`, [pr.id, JSON.stringify([{ id: model }])]);
+      return pr;
+    };
+    await add('Free A', 'fail429', 'mock-limited', 1);
+    await add('Free B', 'fail429', 'mock-limited', 2);
+    const good = await add('Free C', 'openai', 'mock-gpt', 3);
+    const id = (await carol.post('/chats', {})).body.chat.id;
+    const r = await carol.stream(`/chats/${id}/messages`, { text: 'pool me' });
+    expect(textOf(r.events)).toBe('MOCK REPLY to: pool me');
+    const m = (await carol.get(`/chats/${id}`)).body.messages[1];
+    expect(m.meta.provider).toBe('Free C');
+    expect(m.meta.switched.map((x: any) => x.why)).toEqual(['limit reached', 'limit reached']);
+    // A and B now rest; with C gone, the resting ones are still tried, then an honest "all limited" message.
+    await carol.del(`/providers/${good.id}`);
+    const r2 = await carol.stream(`/chats/${id}/messages`, { text: 'again' });
+    expect(r2.events.filter((e) => e.type === 'route').map((e) => e.provider)).toEqual(['Free A', 'Free B']);
+    const err = r2.events.find((e) => e.type === 'error');
+    expect(err.code).toBe('all_limited');
+    expect(err.error).toMatch(/All 2 connected AIs reached their free usage limit/);
+    expect(err.error).toMatch(/back in about \d+ minute/);
+  });
+  it('quick setup numbers several keys of the same service', async () => {
+    const { numbered } = await import('../src/routes/providers.js');
+    expect(numbered('Google Gemini', [])).toBe('Google Gemini');
+    expect(numbered('Google Gemini', ['Google Gemini', 'Google Gemini 2'])).toBe('Google Gemini 3');
+  });
   it('puts a rate-limited provider on cooldown', async () => {
     const lim = (await alice.post('/providers', { kind: 'openai_compatible', label: 'Limited', baseUrl: `${llm.base}/fail429/v1`, priority: 1 })).body.provider;
     await pool.query("UPDATE providers SET status='working', models='[{\"id\":\"mock-limited\"}]' WHERE id=$1", [lim.id]);

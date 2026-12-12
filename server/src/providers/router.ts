@@ -135,6 +135,31 @@ export async function candidates(userId: string, task: TaskKind): Promise<RouteC
   return preferFree ? out.map((c, i) => ({ c, i })).sort((a, b) => costRank(a.c.provider.kind, a.c.model) - costRank(b.c.provider.kind, b.c.model) || a.i - b.i).map((x) => x.c) : out;
 }
 
+/**
+ * Last resort when every working provider is resting after a rate limit: try them anyway, soonest-back first.
+ * Cooldowns are estimates, and a free quota often comes back earlier than the provider says.
+ */
+export async function restingCandidates(userId: string, task: TaskKind): Promise<RouteChoice[]> {
+  const rows = (await listProviders(userId)).filter((p) => p.enabled && p.status === 'working');
+  rows.sort((a, b) => new Date(a.cooldown_until ?? 0).getTime() - new Date(b.cooldown_until ?? 0).getTime());
+  const out: RouteChoice[] = [];
+  for (const p of rows) {
+    const model = pickModel(p, task);
+    if (model) out.push({ provider: p, model, models: [model] });
+  }
+  return out;
+}
+
+/** Every connected AI hit its limit: honest message with when the first one is expected back. */
+export class AllLimitedError extends Error {
+  constructor(public count: number, public backAt: Date | null, public label: string | null) {
+    const mins = backAt ? Math.max(1, Math.round((backAt.getTime() - Date.now()) / 60000)) : null;
+    super(`All ${count} connected AI${count === 1 ? '' : 's'} reached ${count === 1 ? 'its' : 'their'} free usage limit right now.`
+      + (mins && label ? ` ${label} should be back in about ${mins} minute${mins === 1 ? '' : 's'}.` : '')
+      + ' Tap Retry later, or add another free key (Gemini, Groq or OpenRouter, ideally from a different account) in Settings → AI Providers so I can switch to it automatically.');
+  }
+}
+
 export class NoProviderError extends Error {
   constructor() { super('No AI provider is connected. Open Settings → AI Providers, add an API key and press Test.'); }
 }
@@ -154,9 +179,11 @@ function quotaSeconds(e: ProviderError): number {
  * Records usage and rate-limit headers for every attempt.
  */
 export async function* routeStream(userId: string, task: TaskKind, req: Omit<ChatRequest, 'model'>, attempted?: string[]): AsyncGenerator<RoutedEvent> {
-  const list = await candidates(userId, task);
+  let list = await candidates(userId, task);
+  if (!list.length) list = await restingCandidates(userId, task);
   if (!list.length) throw new NoProviderError();
   let lastErr: unknown;
+  let everyFailureWasLimit = true;
   for (const choice of list) {
     const p = choice.provider;
     let all429 = true;
@@ -183,6 +210,7 @@ export async function* routeStream(userId: string, task: TaskKind, req: Omit<Cha
         await recordUsage(userId, p, model, input, output, false, msg);
         if (produced) throw e; // cannot transparently retry once the user has seen output
         yield { type: 'fallback', from: `${p.label}/${model}`, reason: msg.slice(0, 200) };
+        if (!(e instanceof ProviderError) || e.status !== 429) everyFailureWasLimit = false;
         if (!(e instanceof ProviderError)) { all429 = false; break; }
         if (e.status === 401 || e.status === 403) { await markFailed(p, msg); all429 = false; break; }
         if (e.status === 429) { longest = Math.max(longest, coolAfterQuota(p, model, e)); continue; }
@@ -193,6 +221,11 @@ export async function* routeStream(userId: string, task: TaskKind, req: Omit<Cha
     }
     // Every model of this key is out of quota: rest the whole provider so the next message goes elsewhere quickly.
     if (all429 && longest) await setCooldown(p, Math.min(longest, 3600));
+  }
+  if (everyFailureWasLimit && list.length > 1) {
+    const rows = (await listProviders(userId)).filter((p) => p.enabled && p.status === 'working' && p.cooldown_until);
+    const next = rows.sort((a, b) => new Date(a.cooldown_until!).getTime() - new Date(b.cooldown_until!).getTime())[0];
+    throw new AllLimitedError(list.length, next ? new Date(next.cooldown_until!) : null, next?.label ?? null);
   }
   throw lastErr instanceof Error ? lastErr : new Error('All providers failed');
 }

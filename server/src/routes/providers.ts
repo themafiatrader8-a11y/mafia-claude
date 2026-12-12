@@ -132,13 +132,19 @@ providersRouter.post('/quick', async (req, res) => {
     // Newest quick-setup key goes first, so the key the person just added is the one chat uses.
     const top = Math.min(...rows.map((r) => r.priority), 1000);
     p = (await one<ProviderRow>(`INSERT INTO providers(user_id, kind, label, base_url, api_key_enc, priority) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-      [req.user!.id, d.kind, d.label ?? PROVIDERS[d.kind].name, d.baseUrl ?? null, encryptSecret(apiKey), Math.max(1, top - 1)]))!;
+      [req.user!.id, d.kind, numbered(d.label ?? PROVIDERS[d.kind].name, rows.map((r) => r.label)), d.baseUrl ?? null, encryptSecret(apiKey), Math.max(1, top - 1)]))!;
     await audit(req.user!.id, 'provider.add', { provider: p.id, kind: d.kind, quick: true }, req.ip);
   }
   const r = await testProvider(p);
   await audit(req.user!.id, 'provider.test', { provider: p.id, ok: r.ok }, req.ip);
   res.json({ ok: r.ok, error: r.error, detected: PROVIDERS[d.kind].name, provider: view(r.provider) });
 });
+
+/** "Google Gemini", "Google Gemini 2", … so several keys of one service are easy to tell apart. */
+export function numbered(base: string, taken: string[]): string {
+  if (!taken.includes(base)) return base;
+  for (let n = 2; ; n++) if (!taken.includes(`${base} ${n}`)) return `${base} ${n}`;
+}
 
 function decryptSafe(enc: string | null): string | null { try { return decryptSecret(enc); } catch { return null; } }
 
