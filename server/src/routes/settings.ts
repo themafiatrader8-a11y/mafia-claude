@@ -6,7 +6,8 @@ import { HttpError, parse } from '../lib/http.js';
 import { audit } from '../lib/audit.js';
 import { getSettings, saveSettings } from '../lib/settings.js';
 import { maskSecret } from '../lib/crypto.js';
-import { toolStatuses } from '../tools/registry.js';
+import { resolveTools, toolStatuses } from '../tools/registry.js';
+import { geminiRefusals, toGeminiDeclarations } from '../providers/gemini-schema.js';
 import { sttAvailable, transcribe } from '../tools/media.js';
 import { searchAvailable } from '../tools/web.js';
 import { freeToolsMap } from '../tools/free-map.js';
@@ -60,7 +61,17 @@ settingsRouter.put('/', async (req, res) => {
 });
 
 settingsRouter.get('/tools', async (req, res) => {
-  res.json({ tools: await toolStatuses(req.user!.id), agents: Object.entries(AGENTS).map(([id, a]) => ({ id, brief: a.brief, tools: a.tools })) });
+  // Tools whose input format Gemini cannot take as-is: adjusted, left out, or refused by Gemini itself.
+  const { tools } = await resolveTools(req.user!.id);
+  const { warnings } = toGeminiDeclarations(tools.map((t) => ({ name: t.id, description: t.description, schema: t.schema })));
+  const label = new Map(tools.map((t) => [t.id, t.name]));
+  const refused = geminiRefusals();
+  for (const t of tools) {
+    const r = refused.get(t.id);
+    if (r && r.sticky && !warnings.some((w) => w.tool === t.id && w.dropped)) warnings.push({ tool: t.id, dropped: true, message: `Gemini refused it (${r.message.slice(0, 160)}); left out of Gemini replies, other AIs still use it` });
+  }
+  const geminiWarnings = warnings.map((w) => ({ ...w, label: label.get(w.tool) ?? w.tool }));
+  res.json({ tools: await toolStatuses(req.user!.id), geminiWarnings, agents: Object.entries(AGENTS).map(([id, a]) => ({ id, brief: a.brief, tools: a.tools })) });
 });
 
 settingsRouter.get('/free-tools', async (req, res) => {

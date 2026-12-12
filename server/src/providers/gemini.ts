@@ -1,16 +1,10 @@
 import { httpFail, readRateLimit, readSSE, safeJson } from './sse.js';
+import { failedDeclarationIndex, geminiSkips, recordGeminiRefusal, toGeminiDeclaration, toGeminiDeclarations, type GeminiDecl } from './gemini-schema.js';
 import { ProviderError, type ChatRequest, type NormMessage, type ProviderAdapter, type ProviderConn, type StreamEvent } from './types.js';
 
-/** Gemini accepts an OpenAPI subset; drop keys it rejects. */
+/** Kept for callers that convert one schema: the full converter lives in gemini-schema.ts. */
 export function geminiSchema(s: any): any {
-  if (Array.isArray(s)) return s.map(geminiSchema);
-  if (!s || typeof s !== 'object') return s;
-  const out: any = {};
-  for (const [k, v] of Object.entries(s)) {
-    if (['additionalProperties', '$schema', 'default', 'examples', '$id', 'title'].includes(k)) continue;
-    out[k] = typeof v === 'object' ? geminiSchema(v) : v;
-  }
-  return out;
+  return toGeminiDeclaration({ name: 'x', description: 'x', schema: s }).decl?.parameters ?? { type: 'object' };
 }
 
 export function toGeminiContents(msgs: NormMessage[]): any[] {
@@ -57,9 +51,23 @@ export const geminiAdapter: ProviderAdapter = {
       generationConfig: { maxOutputTokens: req.maxTokens },
     };
     if (req.system) body.systemInstruction = { parts: [{ text: req.system }] };
-    if (req.tools.length) body.tools = [{ functionDeclarations: req.tools.map((t) => ({ name: t.name, description: t.description, parameters: geminiSchema(t.schema) })) }];
+    let decls: GeminiDecl[] = req.tools.length ? toGeminiDeclarations(req.tools).decls.filter((d) => !geminiSkips(d.name)) : [];
     const url = `${conn.baseUrl}/v1beta/models/${encodeURIComponent(req.model)}:streamGenerateContent?alt=sse`;
-    const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': key(conn) }, body: JSON.stringify(body), signal: req.signal });
+    const send = () => {
+      if (decls.length) body.tools = [{ functionDeclarations: decls }]; else delete body.tools;
+      return fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': key(conn) }, body: JSON.stringify(body), signal: req.signal });
+    };
+    let res = await send();
+    // Safety net: if Gemini still refuses a tool schema, retry once without that tool (or without tools), so the chat answers.
+    if (res.status === 400 && decls.length) {
+      const err = await httpFail(res, 'Gemini');
+      if (!/function_?declarations|tools\[|parameters|schema/i.test(err.message)) throw err;
+      const i = failedDeclarationIndex(err.message);
+      const bad = i !== undefined && decls[i] ? [decls[i]] : decls;
+      for (const d of bad) recordGeminiRefusal(d.name, err.message.replace(/^Gemini:\s*(HTTP \d+\s*)?/, ''), bad.length === 1);
+      decls = decls.filter((d) => !bad.includes(d));
+      res = await send();
+    }
     if (!res.ok) throw await httpFail(res, 'Gemini');
     const rl = readRateLimit(res.headers);
     if (rl) yield { type: 'ratelimit', info: rl };
