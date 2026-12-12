@@ -29,6 +29,7 @@ const Put = z.object({
   permissions: z.record(z.string().max(80), z.enum(['auto', 'confirm', 'off'])).optional(),
   routing: z.object({ fallback: z.boolean().optional(), preferLocal: z.boolean().optional(), preferFree: z.boolean().optional() }).optional(),
   memoryEnabled: z.boolean().optional(),
+  budget: z.object({ enabled: z.boolean().optional(), monthlyInr: z.number().min(0).max(1_000_000).optional(), usdInr: z.number().min(1).max(1000).optional() }).optional(),
 });
 
 settingsRouter.put('/', async (req, res) => {
@@ -39,6 +40,7 @@ settingsRouter.put('/', async (req, res) => {
   if (b.permissions) next.permissions = { ...(data.permissions ?? {}), ...b.permissions };
   if (b.routing) next.routing = { ...(data.routing ?? {}), ...b.routing };
   if (b.memoryEnabled !== undefined) next.memoryEnabled = b.memoryEnabled;
+  if (b.budget) next.budget = { ...(data.budget ?? {}), ...b.budget };
   let newSecrets: Record<string, string> | undefined;
   if (b.searchKey) {
     const prov = next.search?.provider;

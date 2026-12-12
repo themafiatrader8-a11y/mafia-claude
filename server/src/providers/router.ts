@@ -3,6 +3,7 @@ import { getSettings } from '../lib/settings.js';
 import { connOf, listProviders, markFailed, recordUsage, saveRateLimit, setCooldown, type ProviderRow } from './store.js';
 import { ProviderError, type ChatRequest, type StreamEvent } from './types.js';
 import { needsAutoTest, testProvider } from './tester.js';
+import { budgetState, BudgetError, isFree, isPremium } from './budget.js';
 
 /** Lightweight task classifier used for model selection. Runs locally, no AI call. */
 export function classifyTask(text: string, hasImages: boolean): TaskKind {
@@ -97,15 +98,38 @@ export function modelsToTry(p: ProviderRow, task: TaskKind, preferFree = false):
 export interface RouteChoice { provider: ProviderRow; model: string; models: string[] }
 
 /**
- * Cost rank for free-model priority: 0 = runs locally (Ollama), 1 = provider with a free tier
- * (Groq, Gemini) or an OpenAI-compatible endpoint whose chosen model is marked ":free" (OpenRouter),
- * 2 = paid per token. Within a rank the user's own priority order is kept.
+ * Cost rank: 0 = runs locally (Ollama), 1 = free (free-tier key, ChatGPT plan, ":free" model),
+ * 2 = paid and cheap, 3 = paid premium (Claude Sonnet/Opus, GPT-5, Gemini Pro…).
  */
-export function costRank(kind: ProviderRow['kind'], model: string): number {
-  if (kind === 'ollama') return 0;
-  if (kind === 'groq' || kind === 'gemini' || kind === 'chatgpt') return 1; // free tier, or already paid via the ChatGPT plan
-  if (kind === 'openai_compatible' && /:free$/.test(model)) return 1;
-  return 2;
+export function costRank(p: Pick<ProviderRow, 'kind' | 'models'>, model: string): number {
+  if (p.kind === 'ollama') return 0;
+  if (isFree(p, model)) return 1;
+  return isPremium(p, model) ? 3 : 2;
+}
+
+/** Hard tasks may use a premium model (when the budget allows); everyday chat uses free or cheap ones. */
+export function isHard(task: TaskKind): boolean { return task === 'coding' || task === 'analysis'; }
+
+/** Strong but cheap models in an OpenRouter-style catalogue, best first. */
+const CHEAP_STRONG = [/^google\/gemini-[\d.]+-flash$/, /^google\/gemini-[\d.]+-flash(?!.*(lite|image|tts|preview|exp))/, /^deepseek\/deepseek-(chat|v\d)/, /^deepseek\//, /^openai\/gpt-5[\d.]*-mini/, /^qwen\/qwen3/, /^meta-llama\/llama-[34]/];
+const PREMIUM = [/^anthropic\/claude-sonnet/, /^anthropic\/claude-[\d.-]*sonnet/, /^anthropic\/claude-opus/, /^openai\/gpt-5(?!.*(mini|nano))/, /^google\/gemini-[\d.]+-pro/];
+
+/** An OpenRouter-style key (model ids like "vendor/model") without a pinned model: offer free, cheap and premium as separate choices. */
+function catalogueChoices(p: ProviderRow, cooling: (id: string) => boolean): RouteChoice[] {
+  const ids = chatIds(p).filter((id) => !cooling(id));
+  const out: RouteChoice[] = [];
+  const free = ids.filter((id) => /:free$/.test(id));
+  const freePick = bestMatch(free, /gemini|deepseek|llama-3\.3|qwen|gpt-oss/, new Set()) ?? free[0];
+  if (freePick) out.push({ provider: p, model: freePick, models: [freePick] });
+  const paid = ids.filter((id) => !/:free$/.test(id));
+  for (const list of [CHEAP_STRONG, PREMIUM]) {
+    for (const re of list) { const hit = bestMatch(paid, re, new Set()); if (hit) { out.push({ provider: p, model: hit, models: [hit] }); break; } }
+  }
+  return out;
+}
+
+function isCatalogue(p: ProviderRow): boolean {
+  return p.kind === 'openai_compatible' && !p.default_model && !Object.keys(p.task_models ?? {}).length && chatIds(p).some((id) => id.includes('/'));
 }
 
 /** Candidates: only providers that are enabled, tested as working and not in a rate-limit cooldown. */
@@ -128,18 +152,50 @@ export async function candidates(userId: string, task: TaskKind): Promise<RouteC
   for (const p of rows) {
     if (!p.enabled || p.status !== 'working') continue;
     if (p.cooldown_until && new Date(p.cooldown_until).getTime() > now) continue;
+    if (isCatalogue(p)) { out.push(...catalogueChoices(p, (id) => modelCooling(p, id))); continue; }
     const models = modelsToTry(p, task, preferFree);
     if (models.length) out.push({ provider: p, model: models[0], models });
   }
-  // Stable sort keeps the user's priority order inside each cost rank.
-  return preferFree ? out.map((c, i) => ({ c, i })).sort((a, b) => costRank(a.c.provider.kind, a.c.model) - costRank(b.c.provider.kind, b.c.model) || a.i - b.i).map((x) => x.c) : out;
+  // Order by cost rank; the stable sort keeps the user's priority order inside each rank.
+  // Free first (default): free → cheap → premium; hard tasks: free → premium → cheap.
+  // Free first off: the user's own priority order only.
+  if (!preferFree) return out;
+  const order = isHard(task) ? [0, 1, 3, 2] : [0, 1, 2, 3];
+  const pos = (c: RouteChoice) => order.indexOf(costRank(c.provider, c.model));
+  return out.map((c, i) => ({ c, i })).sort((a, b) => pos(a.c) - pos(b.c) || a.i - b.i).map((x) => x.c);
+}
+
+/**
+ * Last resort when every working provider is resting after a rate limit: try them anyway, soonest-back first.
+ * Cooldowns are estimates, and a free quota often comes back earlier than the provider says.
+ */
+export async function restingCandidates(userId: string, task: TaskKind): Promise<RouteChoice[]> {
+  const rows = (await listProviders(userId)).filter((p) => p.enabled && p.status === 'working');
+  rows.sort((a, b) => new Date(a.cooldown_until ?? 0).getTime() - new Date(b.cooldown_until ?? 0).getTime());
+  const out: RouteChoice[] = [];
+  for (const p of rows) {
+    const model = pickModel(p, task);
+    if (model) out.push({ provider: p, model, models: [model] });
+  }
+  return out;
+}
+
+/** Every connected AI hit its limit: honest message with when the first one is expected back. */
+export class AllLimitedError extends Error {
+  constructor(public count: number, public backAt: Date | null, public label: string | null) {
+    const mins = backAt ? Math.max(1, Math.round((backAt.getTime() - Date.now()) / 60000)) : null;
+    super(`All ${count} connected AI${count === 1 ? '' : 's'} reached ${count === 1 ? 'its' : 'their'} free usage limit right now.`
+      + (mins && label ? ` ${label} should be back in about ${mins} minute${mins === 1 ? '' : 's'}.` : '')
+      + ' Tap Retry later, or add another free key (Gemini, Groq or OpenRouter, ideally from a different account) in Settings → AI Providers so I can switch to it automatically.');
+  }
 }
 
 export class NoProviderError extends Error {
   constructor() { super('No AI provider is connected. Open Settings → AI Providers, add an API key and press Test.'); }
 }
 
-export type RoutedEvent = StreamEvent | { type: 'route'; providerId: string; providerKind: string; providerLabel: string; model: string } | { type: 'fallback'; from: string; reason: string };
+export type RoutedEvent = StreamEvent | { type: 'route'; providerId: string; providerKind: string; providerLabel: string; model: string } | { type: 'fallback'; from: string; reason: string }
+  | { type: 'cost'; usd: number; model: string };
 
 /** "limit: 0" means this key has no quota at all for the model (typical for Pro models on free Gemini keys). */
 function quotaSeconds(e: ProviderError): number {
@@ -154,11 +210,23 @@ function quotaSeconds(e: ProviderError): number {
  * Records usage and rate-limit headers for every attempt.
  */
 export async function* routeStream(userId: string, task: TaskKind, req: Omit<ChatRequest, 'model'>, attempted?: string[]): AsyncGenerator<RoutedEvent> {
-  const list = await candidates(userId, task);
+  let list = await candidates(userId, task);
+  if (!list.length) list = await restingCandidates(userId, task);
   if (!list.length) throw new NoProviderError();
   let lastErr: unknown;
+  let everyFailureWasLimit = true;
+  const budget = await budgetState(userId);
+  let budgetBlocked = false;
+  let tried = 0;
   for (const choice of list) {
     const p = choice.provider;
+    // Budget mode: no paid calls once the monthly cap is reached; no premium models from 80% on.
+    // (Everyday tasks already reach premium models last, see candidates().)
+    if (budget.enabled && !isFree(p, choice.model)) {
+      if (budget.over) { budgetBlocked = true; yield { type: 'fallback', from: `${p.label}/${choice.model}`, reason: 'monthly budget used up' }; continue; }
+      if (isPremium(p, choice.model) && budget.warn) { budgetBlocked = true; yield { type: 'fallback', from: `${p.label}/${choice.model}`, reason: 'budget almost used up: premium model paused' }; continue; }
+    }
+    tried++;
     let all429 = true;
     let longest = 0;
     for (const model of choice.models) {
@@ -174,7 +242,8 @@ export async function* routeStream(userId: string, task: TaskKind, req: Omit<Cha
           if (ev.type === 'text' || ev.type === 'tool_call') produced = true;
           yield ev;
         }
-        await recordUsage(userId, p, model, input, output, true);
+        const usd = await recordUsage(userId, p, model, input, output, true);
+        yield { type: 'cost', usd, model };
         return;
       } catch (e: any) {
         if (req.signal?.aborted) { await recordUsage(userId, p, model, input, output, true, 'stopped by user'); throw e; }
@@ -183,6 +252,7 @@ export async function* routeStream(userId: string, task: TaskKind, req: Omit<Cha
         await recordUsage(userId, p, model, input, output, false, msg);
         if (produced) throw e; // cannot transparently retry once the user has seen output
         yield { type: 'fallback', from: `${p.label}/${model}`, reason: msg.slice(0, 200) };
+        if (!(e instanceof ProviderError) || e.status !== 429) everyFailureWasLimit = false;
         if (!(e instanceof ProviderError)) { all429 = false; break; }
         if (e.status === 401 || e.status === 403) { await markFailed(p, msg); all429 = false; break; }
         if (e.status === 429) { longest = Math.max(longest, coolAfterQuota(p, model, e)); continue; }
@@ -193,6 +263,12 @@ export async function* routeStream(userId: string, task: TaskKind, req: Omit<Cha
     }
     // Every model of this key is out of quota: rest the whole provider so the next message goes elsewhere quickly.
     if (all429 && longest) await setCooldown(p, Math.min(longest, 3600));
+  }
+  if (budgetBlocked && (!tried || everyFailureWasLimit)) throw new BudgetError(budget);
+  if (everyFailureWasLimit && list.length > 1) {
+    const rows = (await listProviders(userId)).filter((p) => p.enabled && p.status === 'working' && p.cooldown_until);
+    const next = rows.sort((a, b) => new Date(a.cooldown_until!).getTime() - new Date(b.cooldown_until!).getTime())[0];
+    throw new AllLimitedError(list.length, next ? new Date(next.cooldown_until!) : null, next?.label ?? null);
   }
   throw lastErr instanceof Error ? lastErr : new Error('All providers failed');
 }

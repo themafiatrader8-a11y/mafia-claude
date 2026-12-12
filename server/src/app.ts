@@ -29,6 +29,16 @@ export function createApp() {
     } },
     crossOriginEmbedderPolicy: false,
   }));
+  // Isolated frame for live previews of HTML/SVG the AI writes (like Claude artifacts). The page runs in an opaque-origin
+  // sandbox: it can run its own scripts but cannot read MAFIA CLAUDE's cookies, storage or API.
+  app.get('/sandbox.html', (_req, res) => {
+    res.removeHeader('X-Frame-Options');
+    res.set({
+      'content-security-policy': "default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; frame-ancestors 'self'; sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads",
+      'cache-control': 'no-store', 'content-type': 'text/html; charset=utf-8',
+    });
+    res.send(SANDBOX_HTML);
+  });
   app.use(express.json({ limit: '2mb' }));
   app.use(cookieParser());
 
@@ -62,3 +72,12 @@ export function createApp() {
   app.use(errorHandler);
   return app;
 }
+
+const SANDBOX_HTML = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="margin:0;background:#fff"><script>
+window.addEventListener('message', function (e) {
+  if (e.source !== parent || !e.data || e.data.type !== 'mc-render') return;
+  document.open(); document.write(String(e.data.html)); document.close();
+}, { once: true });
+parent.postMessage({ type: 'mc-sandbox-ready' }, '*');
+</script></body></html>`;

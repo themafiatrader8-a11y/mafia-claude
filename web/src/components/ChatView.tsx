@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, streamPost, type Msg, type StreamEvent } from '../api';
+import { api, ApiError, NETWORK_ERROR, streamPost, type Msg, type StreamEvent } from '../api';
 import { go } from '../router';
 import { Composer, type Attachment } from './Composer';
 import { Crown, Horizon, Wordmark } from './Brand';
 import { Markdown } from './Markdown';
-import { IconCheck, IconCopy, IconEdit, IconFile, IconRefresh, IconTool, IconX } from './Icons';
+import { openPreview, PreviewPanel } from './Preview';
+import { IconCheck, IconCopy, IconEdit, IconFile, IconRefresh, IconSpeaker, IconStop, IconTool, IconX } from './Icons';
 
 /** A send started on the welcome screen, picked up after the new chat's view mounts. */
 let pendingSend: { chatId: string; text: string; atts: Attachment[] } | null = null;
@@ -17,13 +18,17 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
   const [busy, setBusy] = useState(false);
   const [live, setLive] = useState<Record<string, LiveTool>>({});
   const [confirm, setConfirm] = useState<Confirm | null>(null);
-  const [error, setError] = useState<{ text: string; code?: string } | null>(null);
+  const [error, setError] = useState<{ text: string; code?: string; retry?: () => void } | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
+  const [atBottom, setAtBottom] = useState(true);
+  const seen = useRef(0);
   const [route, setRoute] = useState<Record<string, string>>({});
   const [loaded, setLoaded] = useState(!chatId);
   const [providerCount, setProviderCount] = useState<number | null>(null);
   const [projectName, setProjectName] = useState<string | null>(null);
   const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const attachRef = useRef<((id: string) => void) | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const scroller = useRef<HTMLDivElement>(null);
@@ -38,6 +43,7 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
         const c = (last.content.toolCalls ?? []).find((x: any) => x.id === last.meta.pendingCallId);
         if (c) setConfirm({ callId: c.id, tool: c.name, toolName: c.name, args: c.args, reason: 'This action needs your approval.' });
       }
+      if (r.running && !abortRef.current) attachRef.current?.(chatId);
       if (r.chat.project_id) api.get(`/projects/${r.chat.project_id}`).then((p) => setProjectName(p.project.name)).catch(() => {});
     } catch (e: any) { setError({ text: e.message }); }
     setLoaded(true);
@@ -57,23 +63,64 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
       case 'text':
         setMsgs((m) => m.map((x) => (x.id === e.messageId ? { ...x, content: { ...x.content, text: (x.content.text ?? '') + e.delta } } : x)));
         break;
+      case 'retry': setMsgs((m) => m.filter((x) => x.id !== e.messageId)); break;
       case 'route': setRoute((r) => ({ ...r, [e.messageId]: `${e.provider} · ${e.model}` })); break;
       case 'fallback': setRoute((r) => ({ ...r, [e.messageId]: `${e.from} unavailable, trying another model…` })); break;
       case 'tool_start': setLive((l) => ({ ...l, [e.callId]: { callId: e.callId, toolName: e.toolName, notes: [] } })); break;
       case 'tool_progress': setLive((l) => (l[e.callId] ? { ...l, [e.callId]: { ...l[e.callId], notes: [...l[e.callId].notes.slice(-4), e.note] } } : l)); break;
       case 'confirm': setConfirm({ callId: e.callId, tool: e.tool, toolName: e.toolName, args: e.args, reason: e.reason }); break;
       // Provider errors are already shown inside the failed reply; only show other errors (length limit, refusal…) here.
-      case 'error': if (e.code !== 'provider_error' && e.code !== 'no_provider') setError({ text: e.error, code: e.code }); break;
+      case 'error': if (!['provider_error', 'no_provider', 'empty_reply', 'all_limited', 'budget_over'].includes(e.code)) setError({ text: e.error, code: e.code }); break;
     }
   }, []);
 
-  const run = useCallback(async (path: string, body: unknown, id: string) => {
-    setBusy(true); setError(null); setConfirm(null);
+  /**
+   * Sends (or attaches to) a reply and follows it to the end. If the connection drops (bad network, app in background),
+   * it re-attaches to the reply that keeps running on the server and continues from the last event it saw.
+   */
+  const run = useCallback(async (path: string, body: unknown, id: string, attachOnly = false) => {
+    setBusy(true); setError(null); setConfirm(null); setReconnecting(false);
+    seen.current = 0;
     const ctrl = new AbortController(); abortRef.current = ctrl;
-    try { await streamPost(`/chats/${id}${path}`, body, onEvent, ctrl.signal); }
-    catch (e: any) { if (e.name !== 'AbortError') setError({ text: e.message }); }
-    finally { setBusy(false); setLive({}); setRoute({}); abortRef.current = null; await load(); onChanged(); }
+    let finished = false;
+    const handle = (e: StreamEvent) => { seen.current++; if (e.type === 'done') finished = true; onEvent(e); };
+    let failure: ApiError | null = null;
+    try {
+      if (!attachOnly) {
+        try { await streamPost(`/chats/${id}${path}`, body, handle, ctrl.signal); }
+        catch (e: any) {
+          if (e.name === 'AbortError') throw e;
+          if (!(e instanceof ApiError) || (e.code !== 'network' && e.status !== 409 && e.status < 502)) throw e;
+          failure = e;
+        }
+      }
+      for (let attempt = 0; !finished && !ctrl.signal.aborted && attempt < 8; attempt++) {
+        if (!attachOnly || attempt > 0) {
+          setReconnecting(true);
+          await whenVisible();
+          await new Promise((r) => setTimeout(r, Math.min(600 * 2 ** attempt, 8000)));
+        }
+        try { await streamPost(`/chats/${id}/stream?from=${seen.current}`, undefined, handle, ctrl.signal, 'GET'); failure = null; }
+        catch (e: any) {
+          if (e.name === 'AbortError') throw e;
+          if (e instanceof ApiError && e.status === 404) break; // nothing running any more: the saved chat has the result
+          failure = e;
+        }
+      }
+      if (!finished && failure && !ctrl.signal.aborted) {
+        // Never lose the message: Retry resends it if the server didn't get it, or answers it again if it did.
+        const text = (body as any)?.text;
+        setError({ text: failure.code === 'network' ? NETWORK_ERROR : failure.message, code: 'network', retry: async () => {
+          const r = await api.get(`/chats/${id}`).catch(() => null);
+          const lastUser = r ? [...r.messages].reverse().find((m: Msg) => m.role === 'user') : null;
+          if (path === '/messages' && text !== undefined && lastUser?.content.text !== text) run('/messages', body, id);
+          else run('/regenerate', {}, id);
+        } });
+      }
+    } catch (e: any) { if (e.name !== 'AbortError') setError({ text: e.message }); }
+    finally { setBusy(false); setReconnecting(false); setLive({}); setRoute({}); abortRef.current = null; await load(); onChanged(); }
   }, [onEvent, load, onChanged]);
+  attachRef.current = (id: string) => { run('', undefined, id, true); };
 
   // Pick up a message typed on the welcome screen.
   useEffect(() => {
@@ -136,9 +183,13 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
           </div>
         </div>
       ) : (
-        <div className="thread" ref={scroller} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }}>
+        <div className="thread" ref={scroller} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; if (stick.current !== atBottom) setAtBottom(stick.current); }}>
           <div className="thread-inner">
-            {projectName && <div className="project-pill">Project: {projectName}</div>}
+            <div className="thread-tools">
+              {projectName && <div className="project-pill">Project: {projectName}</div>}
+              <span className="spacer" />
+              {visible.length > 0 && !busy && <button className="btn ghost small" title="Download this chat as Markdown" onClick={() => exportChat(msgs)}>Export</button>}
+            </div>
             {visible.map((m) => m.role === 'user' ? (
               <div key={m.id} className="msg user">
                 {editing?.id === m.id ? (
@@ -174,16 +225,67 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
             {error && (
               <div className="chat-error">
                 {error.text}
-                {error.code === 'no_provider' && <> <a href="#/settings/providers">Open AI Providers</a></>}
+                {(error.code === 'no_provider' || error.code === 'budget_warn') && <> <a href="#/settings/providers">Open AI Providers</a></>}
+                {error.retry && !busy && <button className="btn ghost small" onClick={() => { const r = error.retry!; setError(null); r(); }}><IconRefresh width={14} /> Retry</button>}
               </div>
+            )}
+            {reconnecting && busy && (
+              <div className="meta-line warn reconnecting"><span className="spin" /> Connection lost. Reconnecting… the reply keeps going on the server.</div>
             )}
             <div ref={endRef} />
           </div>
         </div>
       )}
+      {!empty && !atBottom && (
+        <button className="to-bottom" aria-label="Scroll to latest" onClick={() => { stick.current = true; setAtBottom(true); endRef.current?.scrollIntoView({ block: 'end', behavior: 'smooth' }); }}>↓</button>
+      )}
+      <PreviewPanel />
       <Composer busy={busy} onSend={send} onStop={stop} projectId={projectId} autoFocus={!chatId} />
     </div>
   );
+}
+
+/** Downloads the chat as a Markdown file (text, files and tool steps), like Claude's export. */
+function exportChat(msgs: Msg[]) {
+  const out: string[] = [];
+  for (const m of msgs) {
+    if (m.role === 'user') {
+      out.push(`## You\n\n${m.content.text ?? ''}`);
+      for (const a of m.content.attachments ?? []) out.push(`- Attachment: ${a.name}`);
+    } else if (m.role === 'assistant') {
+      const parts = [`## MAFIA CLAUDE${m.meta?.model ? ` (${m.meta.model})` : ''}`];
+      if (m.content.text) parts.push(m.content.text);
+      for (const c of m.content.toolCalls ?? []) parts.push(`> Tool: ${c.name}`);
+      if (m.status === 'error' && m.content.error) parts.push(`> Error: ${m.content.error}`);
+      out.push(parts.join('\n\n'));
+    }
+  }
+  const blob = new Blob([`# MAFIA CLAUDE chat\n\n${out.join('\n\n---\n\n')}\n`], { type: 'text/markdown' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `mafia-claude-chat-${new Date().toISOString().slice(0, 10)}.md`;
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+/** Free read-aloud with the phone/browser voice (no API key). Code blocks and Markdown symbols are skipped. */
+function SpeakButton({ text }: { text: string }) {
+  const [on, setOn] = useState(false);
+  useEffect(() => () => { if (on) speechSynthesis.cancel(); }, [on]);
+  const toggle = () => {
+    if (on) { speechSynthesis.cancel(); setOn(false); return; }
+    const plain = text.replace(/```[\s\S]*?```/g, ' (code) ').replace(/[#*_`>|~-]+/g, ' ').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(plain.slice(0, 6000));
+    u.lang = /[\u0900-\u097F]/.test(plain) ? 'hi-IN' : navigator.language || 'en-IN';
+    u.onend = u.onerror = () => setOn(false);
+    speechSynthesis.speak(u); setOn(true);
+  };
+  return <button className={`icon-btn tiny ${on ? 'speaking' : ''}`} title={on ? 'Stop reading' : 'Read aloud'} aria-label={on ? 'Stop reading' : 'Read aloud'} onClick={toggle}>{on ? <IconStop width={15} /> : <IconSpeaker width={15} />}</button>;
+}
+
+function whenVisible(): Promise<void> {
+  if (document.visibilityState === 'visible') return Promise.resolve();
+  return new Promise((r) => document.addEventListener('visibilitychange', function f() {
+    if (document.visibilityState === 'visible') { document.removeEventListener('visibilitychange', f); r(); }
+  }));
 }
 
 function FileChip({ f }: { f: { id: string; name: string; mime: string } }) {
@@ -191,7 +293,16 @@ function FileChip({ f }: { f: { id: string; name: string; mime: string } }) {
   if (f.mime?.startsWith('image/') && !f.mime.includes('svg')) return <a href={url} target="_blank" rel="noopener"><img className="att-img" src={`${url}?inline=1`} alt={f.name} /></a>;
   if (f.mime?.startsWith('video/')) return <div className="att-video"><video controls playsInline preload="metadata" src={`${url}?inline=1`} /><a href={url}>{f.name}</a></div>;
   if (f.mime?.startsWith('audio/')) return <div className="att-audio"><audio controls src={`${url}?inline=1`} /><a href={url}>{f.name}</a></div>;
-  return <a className="chip file" href={url}><IconFile width={14} /> {f.name}</a>;
+  const prev = /html|svg/.test(f.mime ?? '') || /\.(html?|svg)$/i.test(f.name);
+  return (
+    <span className="file-wrap">
+      <a className="chip file" href={url}><IconFile width={14} /> {f.name}</a>
+      {prev && <button className="btn ghost small" onClick={async () => {
+        const r = await fetch(`${url}?inline=1`, { credentials: 'same-origin' });
+        if (r.ok) openPreview({ code: await r.text(), lang: /svg/.test(f.mime ?? '') || /\.svg$/i.test(f.name) ? 'svg' : 'html' });
+      }}>▶ Preview</button>}
+    </span>
+  );
 }
 
 function AssistantMsg({ m, results, live, route, isLast, busy, onRegenerate }: {
@@ -219,15 +330,22 @@ function AssistantMsg({ m, results, live, route, isLast, busy, onRegenerate }: {
           <div className="meta-line err">
             {m.content.error ?? 'Failed.'}
             {/Settings|API key|provider/i.test(m.content.error ?? '') && <> <a href="#/settings/providers">Open AI Providers</a></>}
+            {isLast && !busy && <button className="btn ghost small" onClick={onRegenerate}><IconRefresh width={14} /> Retry</button>}
+          </div>
+        )}
+        {!streaming && (m.meta?.switched ?? []).length > 0 && m.status !== 'error' && (
+          <div className="switched" title="MAFIA CLAUDE switched AI automatically">
+            ⚡ {m.meta.switched.map((x: any) => `${String(x.from).split('/')[0]}: ${x.why}`).filter((v: string, i: number, a: string[]) => a.indexOf(v) === i).join(' · ')} → answered by {m.meta.provider}
           </div>
         )}
         <div className="msg-foot">
-          {via && <span className="via" title="Model chosen automatically">{via}</span>}
+          {via && <span className="via" title="Model chosen automatically">{via}{m.meta?.costInr > 0 && <span title="Estimated cost of this reply (Budget mode)"> · ~₹{m.meta.costInr < 0.1 ? m.meta.costInr.toFixed(3) : m.meta.costInr.toFixed(2)}</span>}</span>}
           {!streaming && text && (
             <button className="icon-btn tiny" title="Copy" onClick={() => { navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1200); }}>
               {copied ? <IconCheck width={15} /> : <IconCopy width={15} />}
             </button>
           )}
+          {!streaming && text && 'speechSynthesis' in window && <SpeakButton text={text} />}
           {isLast && !busy && <button className="icon-btn tiny" title="Regenerate" onClick={onRegenerate}><IconRefresh width={15} /></button>}
         </div>
       </div>
