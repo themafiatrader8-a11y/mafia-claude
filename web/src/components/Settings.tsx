@@ -4,10 +4,11 @@ import { go } from '../router';
 import { IconTrash } from './Icons';
 import { ConnectorCatalog, ToolTotals } from './ConnectorCatalog';
 import { openSignIn, PopularConnectors } from './PopularConnectors';
+import { SubscriptionPanel } from './Subscription';
 
 const TABS: [string, string][] = [
   ['providers', 'AI Providers'], ['free', 'Free tools'], ['search', 'Web search'], ['connectors', 'Connectors (MCP)'], ['tools', 'Tools & permissions'],
-  ['memory', 'Memory'], ['usage', 'Usage'], ['account', 'Account & security'],
+  ['memory', 'Memory'], ['usage', 'Usage'], ['subscription', 'Subscription'], ['account', 'Account & security'],
 ];
 
 export function SettingsPage({ tab, user }: { tab: string; user: User }) {
@@ -24,6 +25,7 @@ export function SettingsPage({ tab, user }: { tab: string; user: User }) {
       {tab === 'tools' && <Tools />}
       {tab === 'memory' && <Memory />}
       {tab === 'usage' && <Usage />}
+      {tab === 'subscription' && <SubscriptionPanel />}
       {tab === 'account' && <Account user={user} />}
     </div></div>
   );
@@ -156,6 +158,9 @@ function BudgetPanel() {
         <h3>Budget mode</h3>
         <label className="check-row tight"><input type="checkbox" checked={b.enabled} onChange={(e) => save({ enabled: e.target.checked })} /> On</label>
       </div>
+      {b.subscription
+        ? <p className="small ok-text">Budget source: your {money(b.subscription.amountInr)}/month subscription ({b.subscription.provider === 'google_play' ? 'Google Play' : 'UPI AutoPay'}){b.subscription.renewsOn ? `, ${b.subscription.cancelAtPeriodEnd ? 'ends' : 'renews'} ${new Date(b.subscription.renewsOn).toLocaleDateString()}` : ''}. It pays for the app, not your AI keys: keep credit on OpenRouter for paid models.</p>
+        : <p className="small muted">Budget source: none yet. <a href="#/settings/subscription" onClick={(e) => { e.preventDefault(); go('/settings/subscription'); }}>Subscribe for ₹159/month with UPI</a></p>}
       <div className="budget-line"><b>{money(b.spentInr)}</b> <span className="muted">of {money(b.monthlyInr)} used this month (estimate) · resets {b.resetsOn}</span></div>
       <div className={'budget-bar ' + (b.over ? 'over' : b.warn ? 'warn' : '')}><span style={{ width: pct + '%' }} /></div>
       <div className="form-grid">

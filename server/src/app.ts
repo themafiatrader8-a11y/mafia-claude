@@ -15,6 +15,7 @@ import { memoryRouter } from './routes/memory.js';
 import { providersRouter } from './routes/providers.js';
 import { mcpOAuthCallback, mcpRouter } from './routes/mcp.js';
 import { settingsRouter } from './routes/settings.js';
+import { billingRouter, billingWebhooks } from './routes/billing.js';
 import { pool } from './db/pool.js';
 
 export function createApp() {
@@ -39,11 +40,14 @@ export function createApp() {
     });
     res.send(SANDBOX_HTML);
   });
-  app.use(express.json({ limit: '2mb' }));
+  // rawBody is kept so payment webhooks can check their signature over the exact bytes received.
+  app.use(express.json({ limit: '2mb', verify: (req, _res, buf) => { (req as any).rawBody = buf; } }));
   app.use(cookieParser());
 
   const api = Router();
   api.use(rateLimit({ windowMs: 60_000, limit: 300, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Too many requests' } }));
+  // Payment gateways call these themselves (no session, no CSRF header); each request is verified by signature/token.
+  api.use('/billing/webhooks', billingWebhooks);
   api.use(csrfGuard);
   api.use(loadUser);
   api.get('/health', async (_req, res) => {
@@ -62,6 +66,7 @@ export function createApp() {
   api.get('/mcp/oauth/callback', mcpOAuthCallback);
   api.use('/mcp', requireUser, mcpRouter);
   api.use('/settings', requireUser, settingsRouter);
+  api.use('/billing', requireUser, billingRouter);
   api.use((_req, _res, next) => next(new HttpError(404, 'Not found')));
   app.use('/api', api);
 

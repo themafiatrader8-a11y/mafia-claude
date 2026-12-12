@@ -129,9 +129,53 @@ All server settings live in `.env` (see `.env.example`):
 | `MCP_REGISTRY_URL` | no | https://registry.modelcontextprotocol.io | MCP Registry used by the connector catalog |
 | `SEND_LIMIT_PER_MIN` | no | 30 | Chat messages per user per minute |
 | `ALLOW_PRIVATE_FETCH` | no | 0 | `1` lets tools/MCP reach private network addresses (dev only) |
+| `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` / `RAZORPAY_WEBHOOK_SECRET` | no | – | Turn on the ₹159/month UPI subscription (see Subscription). `rzp_test_` key = test mode, `rzp_live_` = live |
+| `RAZORPAY_PLAN_ID` | no | auto-created | Use an existing Razorpay plan |
+| `SUBSCRIPTION_PRICE_INR` | no | 159 | Monthly price for new plans |
+| `GOOGLE_PLAY_PACKAGE` / `GOOGLE_PLAY_PRODUCT_ID` / `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON` / `GOOGLE_PLAY_RTDN_TOKEN` | no | – | Google Play subscription verification (Play builds only) |
 
 AI provider keys, search keys and MCP tokens are **not** env vars: each user adds them in Settings and they are stored
 encrypted per user. Each provider bills its own usage to that key; MAFIA CLAUDE does not bypass any limit or billing.
+
+## Subscription (₹159/month, UPI AutoPay or Google Play)
+
+Settings → **Subscription** lets any signed-in user subscribe for ₹159/month. Everything is off until you set the
+env vars below, so nothing changes on a server without them. The subscription is the app's own billing: it does not
+pay OpenRouter or any AI provider (those keys are billed by the provider). Budget mode shows an active subscription as
+the source of the monthly budget.
+
+**UPI AutoPay (web app and the sideloaded APK) via Razorpay Subscriptions.** The user approves a monthly UPI mandate
+on Razorpay's own page; this server never sees or stores UPI/card details, only the `sub_…` id and its status.
+
+1. Create a Razorpay account (razorpay.com). Test mode works right away; live mode needs KYC and activation, and
+   Subscriptions/UPI AutoPay must be enabled on the account.
+2. Dashboard → Account & Settings → API Keys: generate keys (test keys start `rzp_test_`, live `rzp_live_`).
+3. On Render → your service → Environment, add `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` (never commit them).
+4. Dashboard → Webhooks → Add: URL `https://<your-app>.onrender.com/api/billing/webhooks/razorpay`, choose a secret,
+   tick all `subscription.*` events. Put the same secret in `RAZORPAY_WEBHOOK_SECRET`.
+5. Optional: `RAZORPAY_PLAN_ID` to use your own plan; otherwise a ₹159 monthly plan is created on first use.
+6. Going live = replace the test keys and webhook secret with live ones (and add the webhook again in live mode). No code change.
+
+Statuses: created (checkout opened) → pending (mandate approved) → active → past_due (renewal failed, retrying) →
+cancelled / expired. Cancel stops renewal at the end of the paid month. Webhooks are checked with HMAC-SHA256
+(`X-Razorpay-Signature`) over the raw body, de-duplicated by `x-razorpay-event-id`, and older events never overwrite newer ones.
+
+**Google Play Billing (only for an app published on Google Play).** Google Play's policy requires Play Billing for
+digital subscriptions sold inside an app downloaded from Play; the web app and sideloaded APK keep using UPI. The server
+side is ready; the current Android shell does not include the Play Billing Library yet (it has to be built with
+Android Studio/Gradle and published to Play first). The contract for the shell: expose
+`window.MafiaBilling.buy(productId, accountId)` (pass `accountId` as `obfuscatedAccountId`), and after a purchase call
+`window.mafiaPlayPurchase(purchaseToken)`; the server verifies the token (`purchases.subscriptionsv2.get`) and acknowledges it.
+
+1. Play Console developer account, the app published (at least to internal testing), and a subscription product
+   (e.g. `mafia_monthly`, ₹159 monthly base plan).
+2. Google Cloud: enable the Google Play Android Developer API, create a service account + JSON key, and invite it in
+   Play Console → Users and permissions with "View financial data" and "Manage orders and subscriptions".
+3. Env vars: `GOOGLE_PLAY_PACKAGE` (`app.mafiaclaude`), `GOOGLE_PLAY_PRODUCT_ID`, `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON`
+   (the JSON, raw or base64), `GOOGLE_PLAY_RTDN_TOKEN` (a long random string).
+4. Real-time developer notifications: create a Pub/Sub topic, set it in Play Console → Monetization setup, and add a push
+   subscription to `https://<your-app>.onrender.com/api/billing/webhooks/google-play?token=<GOOGLE_PLAY_RTDN_TOKEN>`.
+   Every notification is re-checked with the Play Developer API, so a forged one cannot unlock anything.
 
 ## Connect an AI in one step
 

@@ -157,3 +157,38 @@ CREATE TABLE IF NOT EXISTS audit_log (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS audit_user ON audit_log(user_id, created_at DESC);
+
+-- Billing: the ₹159/month app subscription (Razorpay UPI AutoPay on web/sideloaded APK, Google Play Billing in a Play build).
+-- No card/UPI details are ever stored here: only the gateway's subscription id / Play purchase token and its status.
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  provider text NOT NULL,                 -- 'razorpay' | 'google_play'
+  external_id text NOT NULL,              -- Razorpay subscription id (sub_…) or Play purchase token
+  status text NOT NULL DEFAULT 'created', -- created | pending | active | past_due | paused | cancelled | expired
+  gateway_status text,
+  mode text NOT NULL DEFAULT 'test',      -- 'test' | 'live'
+  amount_inr integer NOT NULL DEFAULT 159,
+  current_period_end timestamptz,
+  cancel_at_period_end boolean NOT NULL DEFAULT false,
+  pay_url text,
+  last_event_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (provider, external_id)
+);
+CREATE INDEX IF NOT EXISTS subscriptions_user ON subscriptions(user_id, updated_at DESC);
+
+-- Webhook de-duplication (gateways retry and may deliver the same event twice).
+CREATE TABLE IF NOT EXISTS billing_events (
+  provider text NOT NULL,
+  event_id text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (provider, event_id)
+);
+
+-- Small key/value store for billing (e.g. the Razorpay plan id created on first use, per mode).
+CREATE TABLE IF NOT EXISTS billing_kv (
+  key text PRIMARY KEY,
+  value text NOT NULL
+);

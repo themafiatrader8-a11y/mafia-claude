@@ -6,6 +6,7 @@ import { encryptSecret, maskSecret, decryptSecret } from '../lib/crypto.js';
 import { HttpError, parse } from '../lib/http.js';
 import { audit } from '../lib/audit.js';
 import { budgetState } from '../providers/budget.js';
+import { currentSubscription, entitled } from '../billing/store.js';
 import { PROVIDERS } from '../providers/catalog.js';
 import { getProvider, listProviders, type ProviderRow } from '../providers/store.js';
 import { pickModel } from '../providers/router.js';
@@ -188,7 +189,10 @@ providersRouter.get('/usage/summary', async (req, res) => {
 providersRouter.get('/budget', async (req, res) => {
   const b = await budgetState(req.user!.id);
   const paid = (await listProviders(req.user!.id)).some((p) => p.enabled && p.status === 'working' && !['gemini', 'groq', 'ollama', 'chatgpt'].includes(p.kind));
-  res.json({ ...b, hasPaidProvider: paid });
+  const sub = await currentSubscription(req.user!.id);
+  // The ₹159 subscription is the app's own billing: shown as the source of the monthly budget, it does not pay any AI provider.
+  const subscription = sub && entitled(sub) ? { provider: sub.provider, amountInr: sub.amount_inr, renewsOn: sub.current_period_end, cancelAtPeriodEnd: sub.cancel_at_period_end } : null;
+  res.json({ ...b, hasPaidProvider: paid, subscription });
 });
 
 /** Local machine info for deciding which local models can run. */
