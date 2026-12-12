@@ -351,3 +351,4 @@ details summary { cursor: pointer; color: var(--muted); }
   .preview-panel { width: 100vw; border-left: 0; padding-top: env(safe-area-inset-top); }
   .to-bottom { bottom: 104px; }
 }
+.icon-btn.speaking { color: var(--gold); }

@@ -5,7 +5,7 @@ import { Composer, type Attachment } from './Composer';
 import { Crown, Horizon, Wordmark } from './Brand';
 import { Markdown } from './Markdown';
 import { openPreview, PreviewPanel } from './Preview';
-import { IconCheck, IconCopy, IconEdit, IconFile, IconRefresh, IconTool, IconX } from './Icons';
+import { IconCheck, IconCopy, IconEdit, IconFile, IconRefresh, IconSpeaker, IconStop, IconTool, IconX } from './Icons';
 
 /** A send started on the welcome screen, picked up after the new chat's view mounts. */
 let pendingSend: { chatId: string; text: string; atts: Attachment[] } | null = null;
@@ -265,6 +265,22 @@ function exportChat(msgs: Msg[]) {
   a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
 
+/** Free read-aloud with the phone/browser voice (no API key). Code blocks and Markdown symbols are skipped. */
+function SpeakButton({ text }: { text: string }) {
+  const [on, setOn] = useState(false);
+  useEffect(() => () => { if (on) speechSynthesis.cancel(); }, [on]);
+  const toggle = () => {
+    if (on) { speechSynthesis.cancel(); setOn(false); return; }
+    const plain = text.replace(/```[\s\S]*?```/g, ' (code) ').replace(/[#*_`>|~-]+/g, ' ').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(plain.slice(0, 6000));
+    u.lang = /[\u0900-\u097F]/.test(plain) ? 'hi-IN' : navigator.language || 'en-IN';
+    u.onend = u.onerror = () => setOn(false);
+    speechSynthesis.speak(u); setOn(true);
+  };
+  return <button className={`icon-btn tiny ${on ? 'speaking' : ''}`} title={on ? 'Stop reading' : 'Read aloud'} aria-label={on ? 'Stop reading' : 'Read aloud'} onClick={toggle}>{on ? <IconStop width={15} /> : <IconSpeaker width={15} />}</button>;
+}
+
 function whenVisible(): Promise<void> {
   if (document.visibilityState === 'visible') return Promise.resolve();
   return new Promise((r) => document.addEventListener('visibilitychange', function f() {
@@ -324,6 +340,7 @@ function AssistantMsg({ m, results, live, route, isLast, busy, onRegenerate }: {
               {copied ? <IconCheck width={15} /> : <IconCopy width={15} />}
             </button>
           )}
+          {!streaming && text && 'speechSynthesis' in window && <SpeakButton text={text} />}
           {isLast && !busy && <button className="icon-btn tiny" title="Regenerate" onClick={onRegenerate}><IconRefresh width={15} /></button>}
         </div>
       </div>
