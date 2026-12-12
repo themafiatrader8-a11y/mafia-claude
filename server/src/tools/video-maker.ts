@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { getFile, readFileData, saveFile } from '../lib/storage.js';
-import { geminiSpeakWav, pollinationsImage } from './media.js';
+import { geminiSpeakWav, pollinationsImage, pollinationsKey } from './media.js';
 import { ffmpegPath, probe, runFfmpeg } from './video-edit.js';
 import type { ToolDef } from './types.js';
 
@@ -99,7 +99,7 @@ export const makeVideo: ToolDef<typeof MakeIn> = {
     const p = ffmpegPath();
     if (!p || !(await fs.access(p).then(() => true, () => false))) return { ok: false, reason: 'FFmpeg is not installed on the server.' };
     if (!fontsDir()) return { ok: false, reason: 'Caption font package is missing on the server.' };
-    return { ok: true, note: 'Free. AI pictures need a free Pollinations key and voiceover a free Gemini key; without them it uses colour backgrounds and captions only.' };
+    return { ok: true, note: 'Free. AI pictures: free Pollinations without a key for the first 4 scenes (one per ~45 s), every scene with a free key. Voiceover needs a free Gemini key.' };
   },
   async run(args, ctx) {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mc-make-'));
@@ -120,13 +120,19 @@ export const makeVideo: ToolDef<typeof MakeIn> = {
       if (args.title) scenes.push({ caption: args.title, seconds: 2.5, title: true });
 
       let imgFails = 0;
+      // Without a key, free keyless Pollinations gives one picture per ~45 s: use it for the first few scenes only.
+      const hasKey = !!(await pollinationsKey(ctx.userId));
+      const KEYLESS_MAX = Number(process.env.VIDEO_KEYLESS_IMAGES ?? 4);
+      let keylessUsed = 0;
       for (const [i, sc] of args.scenes.entries()) {
         ctx.progress?.(`Scene ${i + 1}/${args.scenes.length}: picture`);
         let image: Buffer | null = null;
         if (sc.image_file_id) image = (await fileBuf(ctx.userId, sc.image_file_id)).data;
         else if (sc.image_prompt) {
           try {
-            image = await pollinationsImage(ctx.userId, sc.image_prompt, W, H, ctx.signal);
+            const keyless = !hasKey && keylessUsed < KEYLESS_MAX;
+            if (keyless) { keylessUsed++; ctx.progress?.(`Scene ${i + 1}/${args.scenes.length}: free picture (no key, ~45 s each)`); }
+            image = await pollinationsImage(ctx.userId, sc.image_prompt, W, H, ctx.signal, keyless);
             if (image) {
               const f = await saveFile(ctx.userId, ctx.projectId, `scene-${i + 1}-${Date.now()}.jpg`, 'image/jpeg', image, 'generated');
               spec.scenes[i].image_file_id = f.id;
@@ -135,7 +141,7 @@ export const makeVideo: ToolDef<typeof MakeIn> = {
         }
         scenes.push({ caption: sc.caption, narration: sc.narration, image, seconds: sc.seconds });
       }
-      if (args.scenes.some((s) => s.image_prompt && !s.image_file_id) && !spec.scenes.some((s) => s.image_file_id) && !imgFails) notes.push('No free Pollinations key yet, so colour backgrounds were used. Add one in Settings → Free tools for AI pictures.');
+      if (!hasKey && args.scenes.filter((s) => s.image_prompt && !s.image_file_id).length > keylessUsed) notes.push(`Without a Pollinations key only ${KEYLESS_MAX} free AI pictures fit in one video (one per ~45 s); the other scenes use colour backgrounds. A free key (Settings → Free tools) gives a picture for every scene.`);
 
       const clips: string[] = [];
       let voiceUsed = false;

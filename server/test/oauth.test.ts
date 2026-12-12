@@ -115,6 +115,16 @@ describe('MCP OAuth sign-in', () => {
     expect((await alice.get('/mcp')).body.servers[0].status_detail).toMatch(/access_denied/);
   });
 
+  it('"Waiting for your sign-in" does not stay forever when the service never sends the user back', async () => {
+    const r = await alice.post('/mcp', { name: 'Stuck', url: svc.url, auth: 'oauth' });
+    const sid = r.body.server.id;
+    expect(r.body.server.status_detail).toMatch(/^Waiting for your sign-in/);
+    await pool.query(`UPDATE mcp_servers SET oauth_state_expires = now() - interval '1 minute' WHERE id=$1`, [sid]);
+    const s = (await alice.get('/mcp')).body.servers.find((x: any) => x.id === sid);
+    expect(s.status_detail).toMatch(/Sign-in did not finish: Stuck never sent you back/);
+    expect((await alice.req('DELETE', `/mcp/${sid}`)).status).toBe(200);
+  });
+
   it('sign out removes the tokens', async () => {
     const r = await alice.post(`/mcp/${id}/oauth/start`, {});
     await callback(await approve(r.body.authorizeUrl), alice);

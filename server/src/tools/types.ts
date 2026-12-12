@@ -21,8 +21,11 @@ export interface ToolResult {
   display?: { files?: { id: string; name: string; mime: string }[]; sources?: { title: string; url: string }[]; note?: string };
 }
 
-/** `note`: available, but with a limit the user should know (e.g. needs billing on the key). */
-export interface Availability { ok: boolean; reason?: string; note?: string }
+/**
+ * `note`: extra info shown under the tool. `limited`: it really works only in part (e.g. needs
+ * billing on the key); only then the UI says "Partially working". A plain note is not a limit.
+ */
+export interface Availability { ok: boolean; reason?: string; note?: string; limited?: boolean }
 
 export interface ToolDef<S extends z.ZodTypeAny = z.ZodTypeAny> {
   /** Unique id, also the name the model calls. Lowercase snake_case. */

@@ -468,7 +468,7 @@ function Tools() {
         <thead><tr><th>Capability</th><th>Status</th><th>Needs</th><th>Permission</th></tr></thead>
         <tbody>{data.tools.map((t: any) => (
           <tr key={t.id}><td><b>{t.name}</b><div className="muted small">{t.description}</div></td>
-            <td><Status s={t.available ? (t.note ? 'partial' : 'working') : 'not_connected'} />{!t.available && t.reason && <div className="muted small">{t.reason}</div>}{t.available && t.note && <div className="muted small">{t.note}</div>}</td>
+            <td><Status s={t.available ? (t.limited ? 'partial' : 'working') : 'not_connected'} />{!t.available && t.reason && <div className="muted small">{t.reason}</div>}{t.available && t.note && <div className="muted small">{t.note}</div>}</td>
             <td className="small">{t.auth}</td>
             <td><select value={t.permission} onChange={(e) => set(t.id, e.target.value)}><option value="auto">Run automatically</option><option value="confirm">Ask me first</option><option value="off">Off</option></select></td></tr>
         ))}
