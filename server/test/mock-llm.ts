@@ -30,6 +30,7 @@ function decide(system: string, lastUser: string, lastToolResult: string | null,
   if (t.includes('speak this')) return { tool: { name: 'text_to_speech', args: { text: 'Namaste bhai', voice: 'Puck' } } };
   if (t.includes('draw a crown')) return { tool: { name: 'generate_image', args: { prompt: 'a golden crown on purple' } } };
   if (t.includes('make a video')) return { tool: { name: 'generate_video', args: { prompt: 'a golden crown spinning', aspect_ratio: '9:16' } } };
+  if (t.includes('empty reply')) return { text: '' };
   if (t.includes('slow')) return { text: 'slow-chunk ', chunks: 40, delayMs: 100 };
   const flags = [system.includes('PROJECT-SECRET-WORD') ? 'project-instructions-seen' : '', system.includes('User likes purple') ? 'memory-seen' : ''].filter(Boolean).join(',');
   return { text: `MOCK REPLY to: ${lastUser.slice(0, 100)}${flags ? ` [${flags}]` : ''}` };

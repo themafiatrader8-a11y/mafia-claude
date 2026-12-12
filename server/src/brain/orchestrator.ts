@@ -21,6 +21,7 @@ export type BrainEvent =
   | { type: 'message'; message: DbMessage }
   | { type: 'route'; messageId: string; provider: string; model: string; task: string }
   | { type: 'fallback'; messageId: string; from: string; reason: string }
+  | { type: 'retry'; messageId: string; reason: string }
   | { type: 'text'; messageId: string; delta: string }
   | { type: 'tool_start'; messageId: string; callId: string; tool: string; toolName: string; args: unknown }
   | { type: 'tool_progress'; callId: string; note: string }
@@ -170,6 +171,7 @@ async function loop({ userId, chatId, emit, signal, decision }: RunOpts): Promis
   const ctxBase = { userId, chatId, projectId: chat.project_id, signal, depth: 0 };
 
   let pendingDecision = decision;
+  let emptyRetries = 0;
   for (let step = 0; step < config.maxAgentSteps; step++) {
     const history = await chatMessages(chatId);
     const lastUser = [...history].reverse().find((m) => m.role === 'user');
@@ -234,6 +236,15 @@ async function loop({ userId, chatId, emit, signal, decision }: RunOpts): Promis
       const err = e instanceof NoProviderError ? e.message : friendlyProviderError(e);
       await updateMessage(msg.id, { text, toolCalls: [], error: err }, 'error', meta);
       emit({ type: 'error', error: err, code: e instanceof NoProviderError ? 'no_provider' : 'provider_error' });
+      emit({ type: 'done', status: 'error' });
+      return;
+    }
+    if (!calls.length && !text.trim()) {
+      // An empty answer is never shown as a finished reply: retry once, then explain.
+      if (emptyRetries++ < 1) { await q('DELETE FROM messages WHERE id=$1', [msg.id]); emit({ type: 'retry', messageId: msg.id, reason: 'empty reply' }); continue; }
+      const err = 'The AI sent back an empty reply twice. Tap Retry, or add/choose another AI provider in Settings → AI Providers.';
+      await updateMessage(msg.id, { text: '', toolCalls: [], error: err }, 'error');
+      emit({ type: 'error', error: err, code: 'empty_reply' });
       emit({ type: 'done', status: 'error' });
       return;
     }

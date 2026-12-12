@@ -327,3 +327,7 @@ details summary { cursor: pointer; color: var(--muted); }
 .qs-steps code { word-break: break-all; }
 .qs-links { display: flex; flex-wrap: wrap; gap: 8px; }
 .qs-links .btn { font-size: 13px; padding: 7px 12px; }
+.btn.small { padding: 4px 10px; font-size: 12.5px; margin-left: 8px; display: inline-flex; align-items: center; gap: 5px; vertical-align: middle; }
+.reconnecting { display: flex; align-items: center; gap: 8px; margin-left: 42px; }
+.reconnecting .spin { width: 14px; height: 14px; }
+@media (max-width: 700px) { .reconnecting { margin-left: 0; } }

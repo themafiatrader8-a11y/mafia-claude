@@ -154,6 +154,52 @@ describe('chat', () => {
   });
 });
 
+describe('reliability', () => {
+  it('keeps answering when the connection drops, and the app can re-attach and replay the reply', async () => {
+    const id = (await alice.post('/chats', {})).body.chat.id;
+    // Client "loses network" after the first text chunk.
+    const first = await alice.stream(`/chats/${id}/messages`, { text: 'slow please' }, (e) => (e.type === 'text' ? 'stop' : undefined));
+    expect(first.events.some((e) => e.type === 'text')).toBe(true);
+    const mid = (await alice.get(`/chats/${id}`)).body;
+    expect(mid.running).toBe(true);
+    // Re-attach from the start: full replay, then live events until done.
+    const again = await alice.req('GET', `/chats/${id}/stream?from=0`, undefined, { raw: true });
+    expect(again.status).toBe(200);
+    const body = await again.text();
+    const events = body.split('\n\n').filter((c: string) => c.startsWith('data: ')).map((c: string) => JSON.parse(c.slice(6)));
+    expect(textOf(events)).toBe('slow-chunk '.repeat(40));
+    expect(events.at(-1)).toEqual({ type: 'done', status: 'complete' });
+    const msgs = (await alice.get(`/chats/${id}`)).body.messages;
+    expect(msgs[1].status).toBe('complete');
+    expect(msgs[1].content.text).toBe('slow-chunk '.repeat(40));
+    // Bob cannot attach to Alice's chat.
+    expect((await bob.req('GET', `/chats/${id}/stream`, undefined, { raw: true })).status).toBe(404);
+  });
+  it('an empty AI reply is retried once and then shows a clear error, never a blank bubble', async () => {
+    const id = (await alice.post('/chats', {})).body.chat.id;
+    const r = await alice.stream(`/chats/${id}/messages`, { text: 'empty reply please' });
+    expect(r.events.filter((e) => e.type === 'retry').length).toBe(1);
+    expect(r.events.find((e) => e.type === 'error')?.code).toBe('empty_reply');
+    expect(r.events.at(-1)).toEqual({ type: 'done', status: 'error' });
+    const msgs = (await alice.get(`/chats/${id}`)).body.messages;
+    expect(msgs.map((m: any) => m.role)).toEqual(['user', 'assistant']);
+    expect(msgs[1].status).toBe('error');
+    expect(msgs[1].content.error).toMatch(/Retry/);
+  });
+  it('a reply left "typing" by a crash or restart is marked failed with a Retry hint', async () => {
+    const id = (await alice.post('/chats', {})).body.chat.id;
+    const uid = (await pool.query('SELECT user_id FROM chats WHERE id=$1', [id])).rows[0].user_id;
+    await pool.query(`INSERT INTO messages(chat_id,user_id,role,content) VALUES ($1,$2,'user','{"text":"hi"}')`, [id, uid]);
+    await pool.query(`INSERT INTO messages(chat_id,user_id,role,content,status) VALUES ($1,$2,'assistant','{"text":"half"}','streaming')`, [id, uid]);
+    const m = (await alice.get(`/chats/${id}`)).body.messages[1];
+    expect(m.status).toBe('error');
+    expect(m.content.text).toBe('half');
+    expect(m.content.error).toMatch(/interrupted/);
+    const r = await alice.stream(`/chats/${id}/regenerate`, {});
+    expect(textOf(r.events)).toBe('MOCK REPLY to: hi');
+  });
+});
+
 describe('tools and orchestration', () => {
   it('runs a tool automatically and uses its result (multi-step)', async () => {
     const id = (await alice.post('/chats', {})).body.chat.id;

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, streamPost, type Msg, type StreamEvent } from '../api';
+import { api, ApiError, NETWORK_ERROR, streamPost, type Msg, type StreamEvent } from '../api';
 import { go } from '../router';
 import { Composer, type Attachment } from './Composer';
 import { Crown, Horizon, Wordmark } from './Brand';
@@ -17,13 +17,16 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
   const [busy, setBusy] = useState(false);
   const [live, setLive] = useState<Record<string, LiveTool>>({});
   const [confirm, setConfirm] = useState<Confirm | null>(null);
-  const [error, setError] = useState<{ text: string; code?: string } | null>(null);
+  const [error, setError] = useState<{ text: string; code?: string; retry?: () => void } | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
+  const seen = useRef(0);
   const [route, setRoute] = useState<Record<string, string>>({});
   const [loaded, setLoaded] = useState(!chatId);
   const [providerCount, setProviderCount] = useState<number | null>(null);
   const [projectName, setProjectName] = useState<string | null>(null);
   const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const attachRef = useRef<((id: string) => void) | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const scroller = useRef<HTMLDivElement>(null);
@@ -38,6 +41,7 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
         const c = (last.content.toolCalls ?? []).find((x: any) => x.id === last.meta.pendingCallId);
         if (c) setConfirm({ callId: c.id, tool: c.name, toolName: c.name, args: c.args, reason: 'This action needs your approval.' });
       }
+      if (r.running && !abortRef.current) attachRef.current?.(chatId);
       if (r.chat.project_id) api.get(`/projects/${r.chat.project_id}`).then((p) => setProjectName(p.project.name)).catch(() => {});
     } catch (e: any) { setError({ text: e.message }); }
     setLoaded(true);
@@ -57,23 +61,64 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
       case 'text':
         setMsgs((m) => m.map((x) => (x.id === e.messageId ? { ...x, content: { ...x.content, text: (x.content.text ?? '') + e.delta } } : x)));
         break;
+      case 'retry': setMsgs((m) => m.filter((x) => x.id !== e.messageId)); break;
       case 'route': setRoute((r) => ({ ...r, [e.messageId]: `${e.provider} · ${e.model}` })); break;
       case 'fallback': setRoute((r) => ({ ...r, [e.messageId]: `${e.from} unavailable, trying another model…` })); break;
       case 'tool_start': setLive((l) => ({ ...l, [e.callId]: { callId: e.callId, toolName: e.toolName, notes: [] } })); break;
       case 'tool_progress': setLive((l) => (l[e.callId] ? { ...l, [e.callId]: { ...l[e.callId], notes: [...l[e.callId].notes.slice(-4), e.note] } } : l)); break;
       case 'confirm': setConfirm({ callId: e.callId, tool: e.tool, toolName: e.toolName, args: e.args, reason: e.reason }); break;
       // Provider errors are already shown inside the failed reply; only show other errors (length limit, refusal…) here.
-      case 'error': if (e.code !== 'provider_error' && e.code !== 'no_provider') setError({ text: e.error, code: e.code }); break;
+      case 'error': if (!['provider_error', 'no_provider', 'empty_reply'].includes(e.code)) setError({ text: e.error, code: e.code }); break;
     }
   }, []);
 
-  const run = useCallback(async (path: string, body: unknown, id: string) => {
-    setBusy(true); setError(null); setConfirm(null);
+  /**
+   * Sends (or attaches to) a reply and follows it to the end. If the connection drops (bad network, app in background),
+   * it re-attaches to the reply that keeps running on the server and continues from the last event it saw.
+   */
+  const run = useCallback(async (path: string, body: unknown, id: string, attachOnly = false) => {
+    setBusy(true); setError(null); setConfirm(null); setReconnecting(false);
+    seen.current = 0;
     const ctrl = new AbortController(); abortRef.current = ctrl;
-    try { await streamPost(`/chats/${id}${path}`, body, onEvent, ctrl.signal); }
-    catch (e: any) { if (e.name !== 'AbortError') setError({ text: e.message }); }
-    finally { setBusy(false); setLive({}); setRoute({}); abortRef.current = null; await load(); onChanged(); }
+    let finished = false;
+    const handle = (e: StreamEvent) => { seen.current++; if (e.type === 'done') finished = true; onEvent(e); };
+    let failure: ApiError | null = null;
+    try {
+      if (!attachOnly) {
+        try { await streamPost(`/chats/${id}${path}`, body, handle, ctrl.signal); }
+        catch (e: any) {
+          if (e.name === 'AbortError') throw e;
+          if (!(e instanceof ApiError) || (e.code !== 'network' && e.status !== 409 && e.status < 502)) throw e;
+          failure = e;
+        }
+      }
+      for (let attempt = 0; !finished && !ctrl.signal.aborted && attempt < 8; attempt++) {
+        if (!attachOnly || attempt > 0) {
+          setReconnecting(true);
+          await whenVisible();
+          await new Promise((r) => setTimeout(r, Math.min(600 * 2 ** attempt, 8000)));
+        }
+        try { await streamPost(`/chats/${id}/stream?from=${seen.current}`, undefined, handle, ctrl.signal, 'GET'); failure = null; }
+        catch (e: any) {
+          if (e.name === 'AbortError') throw e;
+          if (e instanceof ApiError && e.status === 404) break; // nothing running any more: the saved chat has the result
+          failure = e;
+        }
+      }
+      if (!finished && failure && !ctrl.signal.aborted) {
+        // Never lose the message: Retry resends it if the server didn't get it, or answers it again if it did.
+        const text = (body as any)?.text;
+        setError({ text: failure.code === 'network' ? NETWORK_ERROR : failure.message, code: 'network', retry: async () => {
+          const r = await api.get(`/chats/${id}`).catch(() => null);
+          const lastUser = r ? [...r.messages].reverse().find((m: Msg) => m.role === 'user') : null;
+          if (path === '/messages' && text !== undefined && lastUser?.content.text !== text) run('/messages', body, id);
+          else run('/regenerate', {}, id);
+        } });
+      }
+    } catch (e: any) { if (e.name !== 'AbortError') setError({ text: e.message }); }
+    finally { setBusy(false); setReconnecting(false); setLive({}); setRoute({}); abortRef.current = null; await load(); onChanged(); }
   }, [onEvent, load, onChanged]);
+  attachRef.current = (id: string) => { run('', undefined, id, true); };
 
   // Pick up a message typed on the welcome screen.
   useEffect(() => {
@@ -175,7 +220,11 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
               <div className="chat-error">
                 {error.text}
                 {error.code === 'no_provider' && <> <a href="#/settings/providers">Open AI Providers</a></>}
+                {error.retry && !busy && <button className="btn ghost small" onClick={() => { const r = error.retry!; setError(null); r(); }}><IconRefresh width={14} /> Retry</button>}
               </div>
+            )}
+            {reconnecting && busy && (
+              <div className="meta-line warn reconnecting"><span className="spin" /> Connection lost. Reconnecting… the reply keeps going on the server.</div>
             )}
             <div ref={endRef} />
           </div>
@@ -184,6 +233,13 @@ export function ChatView({ chatId, projectId, onChanged }: { chatId: string | nu
       <Composer busy={busy} onSend={send} onStop={stop} projectId={projectId} autoFocus={!chatId} />
     </div>
   );
+}
+
+function whenVisible(): Promise<void> {
+  if (document.visibilityState === 'visible') return Promise.resolve();
+  return new Promise((r) => document.addEventListener('visibilitychange', function f() {
+    if (document.visibilityState === 'visible') { document.removeEventListener('visibilitychange', f); r(); }
+  }));
 }
 
 function FileChip({ f }: { f: { id: string; name: string; mime: string } }) {
@@ -219,6 +275,7 @@ function AssistantMsg({ m, results, live, route, isLast, busy, onRegenerate }: {
           <div className="meta-line err">
             {m.content.error ?? 'Failed.'}
             {/Settings|API key|provider/i.test(m.content.error ?? '') && <> <a href="#/settings/providers">Open AI Providers</a></>}
+            {isLast && !busy && <button className="btn ghost small" onClick={onRegenerate}><IconRefresh width={14} /> Retry</button>}
           </div>
         )}
         <div className="msg-foot">
