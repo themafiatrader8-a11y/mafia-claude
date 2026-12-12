@@ -58,6 +58,8 @@ CREATE TABLE IF NOT EXISTS usage_events (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS usage_user ON usage_events(user_id, created_at);
+-- Estimated cost (USD) from token counts × list price; used by Budget mode.
+ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS cost_usd double precision NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),

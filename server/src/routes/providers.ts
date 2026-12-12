@@ -5,6 +5,7 @@ import { one, q } from '../db/pool.js';
 import { encryptSecret, maskSecret, decryptSecret } from '../lib/crypto.js';
 import { HttpError, parse } from '../lib/http.js';
 import { audit } from '../lib/audit.js';
+import { budgetState } from '../providers/budget.js';
 import { PROVIDERS } from '../providers/catalog.js';
 import { getProvider, listProviders, type ProviderRow } from '../providers/store.js';
 import { pickModel } from '../providers/router.js';
@@ -132,13 +133,19 @@ providersRouter.post('/quick', async (req, res) => {
     // Newest quick-setup key goes first, so the key the person just added is the one chat uses.
     const top = Math.min(...rows.map((r) => r.priority), 1000);
     p = (await one<ProviderRow>(`INSERT INTO providers(user_id, kind, label, base_url, api_key_enc, priority) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-      [req.user!.id, d.kind, d.label ?? PROVIDERS[d.kind].name, d.baseUrl ?? null, encryptSecret(apiKey), Math.max(1, top - 1)]))!;
+      [req.user!.id, d.kind, numbered(d.label ?? PROVIDERS[d.kind].name, rows.map((r) => r.label)), d.baseUrl ?? null, encryptSecret(apiKey), Math.max(1, top - 1)]))!;
     await audit(req.user!.id, 'provider.add', { provider: p.id, kind: d.kind, quick: true }, req.ip);
   }
   const r = await testProvider(p);
   await audit(req.user!.id, 'provider.test', { provider: p.id, ok: r.ok }, req.ip);
   res.json({ ok: r.ok, error: r.error, detected: PROVIDERS[d.kind].name, provider: view(r.provider) });
 });
+
+/** "Google Gemini", "Google Gemini 2", … so several keys of one service are easy to tell apart. */
+export function numbered(base: string, taken: string[]): string {
+  if (!taken.includes(base)) return base;
+  for (let n = 2; ; n++) if (!taken.includes(`${base} ${n}`)) return `${base} ${n}`;
+}
 
 function decryptSafe(enc: string | null): string | null { try { return decryptSecret(enc); } catch { return null; } }
 
@@ -172,9 +179,16 @@ providersRouter.post('/chatgpt/finish', async (req, res) => {
 /** Real usage numbers from this server's own records (no estimates). */
 providersRouter.get('/usage/summary', async (req, res) => {
   const rows = await q(`SELECT provider_kind, model, count(*)::int AS requests, sum(input_tokens)::int AS input_tokens, sum(output_tokens)::int AS output_tokens,
-      sum(CASE WHEN ok THEN 0 ELSE 1 END)::int AS failures, max(created_at) AS last_used
+      sum(CASE WHEN ok THEN 0 ELSE 1 END)::int AS failures, max(created_at) AS last_used, sum(cost_usd)::float8 AS cost_usd
     FROM usage_events WHERE user_id=$1 AND created_at > now() - interval '30 days' GROUP BY provider_kind, model ORDER BY requests DESC`, [req.user!.id]);
   res.json({ since: '30 days', usage: rows });
+});
+
+/** Budget mode status: estimated spend this month vs the cap. */
+providersRouter.get('/budget', async (req, res) => {
+  const b = await budgetState(req.user!.id);
+  const paid = (await listProviders(req.user!.id)).some((p) => p.enabled && p.status === 'working' && !['gemini', 'groq', 'ollama', 'chatgpt'].includes(p.kind));
+  res.json({ ...b, hasPaidProvider: paid });
 });
 
 /** Local machine info for deciding which local models can run. */
