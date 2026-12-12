@@ -72,6 +72,7 @@ function Providers() {
     <div className="settings-body">
       <QuickSetup onDone={load} hasWorking={list.some((p) => p.enabled && p.status === 'working')} />
       <p className="muted">MAFIA CLAUDE picks a model automatically for each request (coding, research, analysis, images…) from the providers below, in priority order, and switches to the next one if a provider fails or is rate-limited. Keys are stored encrypted on the server and never shown again. Usage is billed by each provider to your own account.</p>
+      <BudgetPanel />
       <label className="check-row">
         <input type="checkbox" checked={preferFree} onChange={(e) => toggleFree(e.target.checked)} />
         <span><b>Free models first</b> <span className="muted small">— try local (Ollama), free-tier (Gemini, Groq) and “:free” models before paid ones. Free tiers have small limits; paid providers are still used as backup.</span></span>
@@ -105,6 +106,7 @@ function Providers() {
         {err && <div className="form-err">{err}</div>}
         <div className="row-end"><button className="btn primary" onClick={add} disabled={busy === 'add'}>{busy === 'add' ? 'Adding & testing…' : 'Add & test connection'}</button></div>
       </section>
+      {list.length > 0 && <PoolSummary list={list} />}
       {list.length === 0 && <div className="muted pad">No providers yet. Nothing is connected, so the assistant cannot answer.</div>}
       {list.map((p) => (
         <section key={p.id} className="panel glass provider">
@@ -137,6 +139,57 @@ function Providers() {
   );
 }
 
+/** Budget mode: monthly cap for pay-per-use keys (OpenRouter, OpenAI, Anthropic). Spend is an estimate. */
+function BudgetPanel() {
+  const [b, setB] = useState<any>(null);
+  const [err, setErr] = useState('');
+  const load = () => api.get('/providers/budget').then(setB).catch((e) => setErr(e.message));
+  useEffect(() => { load(); }, []);
+  if (!b) return null;
+  const save = async (patch: any) => { setErr(''); try { await api.put('/settings', { budget: patch }); await load(); } catch (e: any) { setErr(e.message); } };
+  const pct = b.monthlyInr > 0 ? Math.min(100, (b.spentInr / b.monthlyInr) * 100) : 100;
+  const money = (x: number) => '₹' + (x < 10 ? x.toFixed(2) : String(Math.round(x)));
+  return (
+    <section className="panel glass budget">
+      <div className="row-between">
+        <h3>Budget mode</h3>
+        <label className="check-row tight"><input type="checkbox" checked={b.enabled} onChange={(e) => save({ enabled: e.target.checked })} /> On</label>
+      </div>
+      <div className="budget-line"><b>{money(b.spentInr)}</b> <span className="muted">of {money(b.monthlyInr)} used this month (estimate) · resets {b.resetsOn}</span></div>
+      <div className={'budget-bar ' + (b.over ? 'over' : b.warn ? 'warn' : '')}><span style={{ width: pct + '%' }} /></div>
+      <div className="form-grid">
+        <label>Monthly budget (₹)<input type="number" min={0} step={1} defaultValue={b.monthlyInr} onBlur={(e) => +e.target.value !== b.monthlyInr && save({ monthlyInr: +e.target.value })} /></label>
+        <label>1 US$ = ₹<input type="number" min={1} step={0.5} defaultValue={b.usdInr} onBlur={(e) => +e.target.value !== b.usdInr && save({ usdInr: +e.target.value })} /></label>
+      </div>
+      <p className="muted small">
+        Order: free AIs first, then cheap strong models (Gemini Flash, DeepSeek…) through a pay-per-use key such as OpenRouter. Premium models (Claude, GPT-5, Gemini Pro) are used for coding/analysis, and only as a last resort for other chats; they pause from 80% of the budget. At 100% paid AIs stop until next month and only free ones answer.
+        {' '}Spend is estimated from token counts × list prices; your provider's dashboard shows the real bill (set a credit limit there too). Images/video made with a paid key are not counted here.
+        {' '}{money(b.monthlyInr)} covers a lot of everyday chat on cheap models, but only limited heavy Claude use.
+      </p>
+      {!b.hasPaidProvider && <p className="small warn-text">No pay-per-use key added yet, so nothing is spent. For better answers within budget, create an OpenRouter key (openrouter.ai/keys), add credit, and paste it above.</p>}
+      {err && <div className="form-err">{err}</div>}
+    </section>
+  );
+}
+
+/** Honest overview of the AI pool: how many can answer now, which are resting after a limit and until when. */
+function PoolSummary({ list }: { list: any[] }) {
+  const now = Date.now();
+  const working = list.filter((p) => p.enabled && p.status === 'working');
+  const resting = working.filter((p) => p.cooldown_until && new Date(p.cooldown_until).getTime() > now);
+  const ready = working.length - resting.length;
+  return (
+    <section className="panel glass pool">
+      <b>{ready} AI{ready === 1 ? '' : 's'} ready{resting.length ? ` · ${resting.length} resting after a limit` : ''}</b>
+      <span className="muted small">
+        {working.length > 1 ? 'When one reaches its limit, MAFIA CLAUDE switches to the next automatically and shows which one answered.' : 'Add more free keys (another Gemini account, Groq, OpenRouter) so chat can switch when this one reaches its limit.'}
+        {' '}Free keys still have real limits set by each company (requests per minute and per day); MAFIA CLAUDE adds none of its own.
+      </span>
+      {resting.map((p) => <span key={p.id} className="small warn-text">{p.label}: back at {new Date(p.cooldown_until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>)}
+    </section>
+  );
+}
+
 const FREE_KEYS: [string, string, string][] = [
   ['Google Gemini', 'https://aistudio.google.com/apikey', 'Free · best for most people · sign in with Google → “Create API key”'],
   ['Groq', 'https://console.groq.com/keys', 'Free · very fast Llama models'],
@@ -151,13 +204,21 @@ function QuickSetup({ onDone, hasWorking }: { onDone: () => void; hasWorking: bo
   const [cgUrl, setCgUrl] = useState('');
   const [cb, setCb] = useState('');
   const quick = async () => {
-    if (!key.trim()) return;
+    // Several keys can be pasted at once (one per line, or separated by spaces/commas): each is detected, saved and tested.
+    const keys = [...new Set(key.split(/[\s,;]+/).map((k) => k.trim()).filter((k) => k.length >= 8))];
+    if (!keys.length) return;
     setBusy('key'); setMsg(null);
-    try {
-      const r = await api.post('/providers/quick', { apiKey: key.trim() });
-      setMsg(r.ok ? { ok: true, text: `${r.detected} connected ✓ ${r.provider.status_detail ?? ''} — you can chat now.` } : { ok: false, text: `${r.detected}: ${r.error}` });
-      if (r.ok) setKey('');
-    } catch (e: any) { setMsg({ ok: false, text: e.message }); }
+    const lines: string[] = [];
+    let ok = 0;
+    for (const k of keys) {
+      const tail = `…${k.slice(-4)}`;
+      try {
+        const r = await api.post('/providers/quick', { apiKey: k });
+        if (r.ok) { ok++; lines.push(`✓ ${r.provider.label} (${tail}) connected`); } else lines.push(`✗ ${r.detected} (${tail}): ${r.error}`);
+      } catch (e: any) { lines.push(`✗ ${tail}: ${e.message}`); }
+    }
+    setMsg({ ok: ok === keys.length, text: `${lines.join('\n')}${ok ? `\n${ok} of ${keys.length} key${keys.length > 1 ? 's' : ''} working — you can chat now. If one hits its free limit, I switch to the next automatically.` : ''}` });
+    if (ok === keys.length) setKey('');
     setBusy(''); onDone();
   };
   const startCg = async () => {
@@ -198,9 +259,9 @@ function QuickSetup({ onDone, hasWorking }: { onDone: () => void; hasWorking: bo
       </div>
       <div className="qs-block">
         <b>Option 2 · Paste any API key</b>
-        <span className="muted small">Gemini, Groq, OpenRouter, OpenAI or Anthropic. The app detects which one it is, picks a model your key can use, and tests it.</span>
+        <span className="muted small">Gemini, Groq, OpenRouter, OpenAI or Anthropic. The app detects which one it is, picks a model your key can use, and tests it. Add several free keys (Shift+Enter for a new line): when one reaches its free limit, chat moves to the next one by itself. Keys from different accounts give more free use; two Gemini keys in the same Google project share one limit.</span>
         <div className="inline-form">
-          <input type="password" value={key} onChange={(e) => setKey(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && quick()} placeholder="Paste key (AIza…, gsk_…, sk-or-…, sk-…, sk-ant-…)" autoComplete="off" />
+          <textarea className="key-box" rows={key.includes('\n') ? 3 : 1} value={key} onChange={(e) => setKey(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); quick(); } }} placeholder="Paste one or more keys (AIza…, gsk_…, sk-or-…, sk-…, sk-ant-…)" autoComplete="off" spellCheck={false} />
           <button className="btn primary" onClick={quick} disabled={!key.trim() || busy === 'key'}>{busy === 'key' ? 'Testing…' : 'Connect'}</button>
         </div>
         <div className="qs-links">
@@ -208,7 +269,7 @@ function QuickSetup({ onDone, hasWorking }: { onDone: () => void; hasWorking: bo
         </div>
       </div>
       <p className="muted small">Claude account login is not possible: Anthropic does not allow other apps to use a Claude.ai subscription. For Claude, use an Anthropic API key (Option 2).</p>
-      {msg && <div className={msg.ok ? 'small ok-text' : 'form-err'}>{msg.text}</div>}
+      {msg && <div className={`${msg.ok ? 'small ok-text' : 'form-err'} pre-line`}>{msg.text}</div>}
     </section>
   );
 }
@@ -403,8 +464,8 @@ function Usage() {
       <p className="muted">Recorded by this server for the last 30 days. Token counts come from each provider's own response. Check your provider dashboards for billing.</p>
       {u.length === 0 ? <div className="muted pad">No requests yet.</div> : (
         <div className="table-wrap"><table className="tbl">
-          <thead><tr><th>Provider</th><th>Model</th><th>Requests</th><th>Failures</th><th>Input tokens</th><th>Output tokens</th><th>Last used</th></tr></thead>
-          <tbody>{u.map((r, i) => <tr key={i}><td>{r.provider_kind}</td><td>{r.model}</td><td>{r.requests}</td><td>{r.failures}</td><td>{r.input_tokens}</td><td>{r.output_tokens}</td><td className="small">{new Date(r.last_used).toLocaleString()}</td></tr>)}</tbody>
+          <thead><tr><th>Provider</th><th>Model</th><th>Requests</th><th>Failures</th><th>Input tokens</th><th>Output tokens</th><th>Est. cost</th><th>Last used</th></tr></thead>
+          <tbody>{u.map((r, i) => <tr key={i}><td>{r.provider_kind}</td><td>{r.model}</td><td>{r.requests}</td><td>{r.failures}</td><td>{r.input_tokens}</td><td>{r.output_tokens}</td><td>{r.cost_usd > 0 ? "$" + r.cost_usd.toFixed(4) : "free"}</td><td className="small">{new Date(r.last_used).toLocaleString()}</td></tr>)}</tbody>
         </table></div>
       )}
     </div>

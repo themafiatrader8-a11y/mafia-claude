@@ -154,6 +154,62 @@ describe('chat', () => {
   });
 });
 
+describe('reliability', () => {
+  it('keeps answering when the connection drops, and the app can re-attach and replay the reply', async () => {
+    const id = (await alice.post('/chats', {})).body.chat.id;
+    // Client "loses network" after the first text chunk.
+    const first = await alice.stream(`/chats/${id}/messages`, { text: 'slow please' }, (e) => (e.type === 'text' ? 'stop' : undefined));
+    expect(first.events.some((e) => e.type === 'text')).toBe(true);
+    const mid = (await alice.get(`/chats/${id}`)).body;
+    expect(mid.running).toBe(true);
+    // Re-attach from the start: full replay, then live events until done.
+    const again = await alice.req('GET', `/chats/${id}/stream?from=0`, undefined, { raw: true });
+    expect(again.status).toBe(200);
+    const body = await again.text();
+    const events = body.split('\n\n').filter((c: string) => c.startsWith('data: ')).map((c: string) => JSON.parse(c.slice(6)));
+    expect(textOf(events)).toBe('slow-chunk '.repeat(40));
+    expect(events.at(-1)).toEqual({ type: 'done', status: 'complete' });
+    const msgs = (await alice.get(`/chats/${id}`)).body.messages;
+    expect(msgs[1].status).toBe('complete');
+    expect(msgs[1].content.text).toBe('slow-chunk '.repeat(40));
+    // Bob cannot attach to Alice's chat.
+    expect((await bob.req('GET', `/chats/${id}/stream`, undefined, { raw: true })).status).toBe(404);
+  });
+  it('an empty AI reply is retried once and then shows a clear error, never a blank bubble', async () => {
+    const id = (await alice.post('/chats', {})).body.chat.id;
+    const r = await alice.stream(`/chats/${id}/messages`, { text: 'empty reply please' });
+    expect(r.events.filter((e) => e.type === 'retry').length).toBe(1);
+    expect(r.events.find((e) => e.type === 'error')?.code).toBe('empty_reply');
+    expect(r.events.at(-1)).toEqual({ type: 'done', status: 'error' });
+    const msgs = (await alice.get(`/chats/${id}`)).body.messages;
+    expect(msgs.map((m: any) => m.role)).toEqual(['user', 'assistant']);
+    expect(msgs[1].status).toBe('error');
+    expect(msgs[1].content.error).toMatch(/Retry/);
+  });
+  it('serves the preview sandbox frame with an isolated, scriptable CSP', async () => {
+    const res = await fetch(app.base.replace(/\/api$/, '') + '/sandbox.html');
+    expect(res.status).toBe(200);
+    const csp = res.headers.get('content-security-policy')!;
+    expect(csp).toMatch(/sandbox allow-scripts/);
+    expect(csp).not.toMatch(/allow-same-origin/);
+    expect(csp).toMatch(/frame-ancestors 'self'/);
+    expect(res.headers.get('x-frame-options')).toBeNull();
+    expect(await res.text()).toContain('mc-render');
+  });
+  it('a reply left "typing" by a crash or restart is marked failed with a Retry hint', async () => {
+    const id = (await alice.post('/chats', {})).body.chat.id;
+    const uid = (await pool.query('SELECT user_id FROM chats WHERE id=$1', [id])).rows[0].user_id;
+    await pool.query(`INSERT INTO messages(chat_id,user_id,role,content) VALUES ($1,$2,'user','{"text":"hi"}')`, [id, uid]);
+    await pool.query(`INSERT INTO messages(chat_id,user_id,role,content,status) VALUES ($1,$2,'assistant','{"text":"half"}','streaming')`, [id, uid]);
+    const m = (await alice.get(`/chats/${id}`)).body.messages[1];
+    expect(m.status).toBe('error');
+    expect(m.content.text).toBe('half');
+    expect(m.content.error).toMatch(/interrupted/);
+    const r = await alice.stream(`/chats/${id}/regenerate`, {});
+    expect(textOf(r.events)).toBe('MOCK REPLY to: hi');
+  });
+});
+
 describe('tools and orchestration', () => {
   it('runs a tool automatically and uses its result (multi-step)', async () => {
     const id = (await alice.post('/chats', {})).body.chat.id;
@@ -233,6 +289,72 @@ describe('routing', () => {
     await pool.query('DELETE FROM providers WHERE id=$1', [broken.id]);
   });
 
+  it('free pool: switches to the next AI on a limit, shows who answered, and explains honestly when all are limited', async () => {
+    const carol = new Client(app.base);
+    expect((await carol.post('/auth/register', { email: 'carol-pool@example.com', password: 'carol-password-1' })).status).toBe(201);
+    const add = async (label: string, path: string, model: string, priority: number) => {
+      const pr = (await carol.post('/providers', { kind: 'openai_compatible', label, baseUrl: `${llm.base}/${path}/v1`, priority })).body.provider;
+      await pool.query(`UPDATE providers SET status='working', models=$2 WHERE id=$1`, [pr.id, JSON.stringify([{ id: model }])]);
+      return pr;
+    };
+    await add('Free A', 'fail429', 'mock-limited', 1);
+    await add('Free B', 'fail429', 'mock-limited', 2);
+    const good = await add('Free C', 'openai', 'mock-gpt', 3);
+    const id = (await carol.post('/chats', {})).body.chat.id;
+    const r = await carol.stream(`/chats/${id}/messages`, { text: 'pool me' });
+    expect(textOf(r.events)).toBe('MOCK REPLY to: pool me');
+    const m = (await carol.get(`/chats/${id}`)).body.messages[1];
+    expect(m.meta.provider).toBe('Free C');
+    expect(m.meta.switched.map((x: any) => x.why)).toEqual(['limit reached', 'limit reached']);
+    // A and B now rest; with C gone, the resting ones are still tried, then an honest "all limited" message.
+    await carol.del(`/providers/${good.id}`);
+    const r2 = await carol.stream(`/chats/${id}/messages`, { text: 'again' });
+    expect(r2.events.filter((e) => e.type === 'route').map((e) => e.provider)).toEqual(['Free A', 'Free B']);
+    const err = r2.events.find((e) => e.type === 'error');
+    expect(err.code).toBe('all_limited');
+    expect(err.error).toMatch(/All 2 connected AIs reached their free usage limit/);
+    expect(err.error).toMatch(/back in about \d+ minute/);
+  });
+  it('budget mode (₹159 default): cheap model for chat, premium only for hard tasks, warning at 80%, paid stops at the cap', async () => {
+    const dave = new Client(app.base);
+    expect((await dave.post('/auth/register', { email: 'dave-budget@example.com', password: 'dave-password-1' })).status).toBe(201);
+    const pr = (await dave.post('/providers', { kind: 'openai_compatible', label: 'OpenRouter', baseUrl: `${llm.base}/openai/v1` })).body.provider;
+    await pool.query(`UPDATE providers SET status='working', models=$2 WHERE id=$1`, [pr.id, JSON.stringify([
+      { id: 'google/gemini-2.5-flash', price: { in: 0.3, out: 2.5 } }, { id: 'anthropic/claude-sonnet-4.5', price: { in: 3, out: 15 } }, { id: 'openai/text-embedding-3-small' }])]);
+    const b0 = (await dave.get('/providers/budget')).body;
+    expect(b0).toMatchObject({ enabled: true, monthlyInr: 159, spentUsd: 0, hasPaidProvider: true });
+    const id = (await dave.post('/chats', {})).body.chat.id;
+    const r1 = await dave.stream(`/chats/${id}/messages`, { text: 'hello there' });
+    expect(r1.events.find((e) => e.type === 'route').model).toBe('google/gemini-2.5-flash');
+    const m1 = (await dave.get(`/chats/${id}`)).body.messages[1];
+    expect(m1.meta.costUsd).toBeCloseTo((11 * 0.3 + 7 * 2.5) / 1e6, 10);
+    const r2 = await dave.stream(`/chats/${id}/messages`, { text: 'debug this python code' });
+    expect(r2.events.find((e) => e.type === 'route').model).toBe('anthropic/claude-sonnet-4.5');
+    // At 80-100% of the budget: premium paused, cheap continues, warning shown.
+    const spent = (await dave.get('/providers/budget')).body.spentInr;
+    expect(spent).toBeGreaterThan(0);
+    await dave.put('/settings', { budget: { monthlyInr: spent / 0.9 } });
+    const r3 = await dave.stream(`/chats/${id}/messages`, { text: 'debug more code' });
+    expect(r3.events.filter((e) => e.type === 'route').map((e) => e.model)).toEqual(['google/gemini-2.5-flash']);
+    expect(r3.events.find((e) => e.type === 'error' && e.code === 'budget_warn')).toBeTruthy();
+    // Over the cap: no paid call at all, honest message.
+    await dave.put('/settings', { budget: { monthlyInr: 0.0001 } });
+    const r4 = await dave.stream(`/chats/${id}/messages`, { text: 'hello again' });
+    expect(r4.events.some((e) => e.type === 'route')).toBe(false);
+    const err = r4.events.find((e) => e.type === 'error');
+    expect(err.code).toBe('budget_over');
+    expect(err.error).toMatch(/monthly AI budget of ₹0.00 is used up/);
+    // Budget mode off: paid calls allowed again.
+    await dave.put('/settings', { budget: { enabled: false } });
+    const r5 = await dave.stream(`/chats/${id}/messages`, { text: 'hello off' });
+    expect(textOf(r5.events)).toBe('MOCK REPLY to: hello off');
+    expect((await dave.get('/providers/usage/summary')).body.usage[0].cost_usd).toBeGreaterThan(0);
+  });
+  it('quick setup numbers several keys of the same service', async () => {
+    const { numbered } = await import('../src/routes/providers.js');
+    expect(numbered('Google Gemini', [])).toBe('Google Gemini');
+    expect(numbered('Google Gemini', ['Google Gemini', 'Google Gemini 2'])).toBe('Google Gemini 3');
+  });
   it('puts a rate-limited provider on cooldown', async () => {
     const lim = (await alice.post('/providers', { kind: 'openai_compatible', label: 'Limited', baseUrl: `${llm.base}/fail429/v1`, priority: 1 })).body.provider;
     await pool.query("UPDATE providers SET status='working', models='[{\"id\":\"mock-limited\"}]' WHERE id=$1", [lim.id]);

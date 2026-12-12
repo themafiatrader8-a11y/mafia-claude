@@ -3,6 +3,6 @@ import react from '@vitejs/plugin-react';
 
 export default defineConfig({
   plugins: [react()],
-  server: { port: 5173, proxy: { '/api': { target: 'http://localhost:8787', changeOrigin: false } } },
+  server: { port: 5173, proxy: { '/api': { target: 'http://localhost:8787', changeOrigin: false }, '/sandbox.html': { target: 'http://localhost:8787' } } },
   build: { outDir: 'dist', sourcemap: false, chunkSizeWarningLimit: 900 },
 });

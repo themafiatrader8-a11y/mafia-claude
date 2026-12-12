@@ -46,7 +46,7 @@ export interface ProviderConn {
 
 export type ProviderKind = 'anthropic' | 'openai' | 'gemini' | 'groq' | 'openai_compatible' | 'ollama' | 'chatgpt';
 
-export interface ModelInfo { id: string; label?: string; vision?: boolean }
+export interface ModelInfo { id: string; label?: string; vision?: boolean; /** USD per 1M tokens, when the provider publishes it (OpenRouter). */ price?: { in: number; out: number } }
 
 export interface ProviderAdapter {
   kind: ProviderKind;

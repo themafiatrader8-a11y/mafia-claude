@@ -1,6 +1,7 @@
 import { q, one } from '../db/pool.js';
 import { decryptSecret } from '../lib/crypto.js';
 import { PROVIDERS } from './catalog.js';
+import { costUsd } from './budget.js';
 import type { ModelInfo, ProviderConn, ProviderKind, RateLimitInfo } from './types.js';
 
 export interface ProviderRow {
@@ -23,9 +24,12 @@ export async function getProvider(userId: string, id: string): Promise<ProviderR
   return one<ProviderRow>('SELECT * FROM providers WHERE user_id=$1 AND id=$2', [userId, id]);
 }
 
-export async function recordUsage(userId: string, p: ProviderRow, model: string, input: number, output: number, ok: boolean, error?: string): Promise<void> {
-  await q('INSERT INTO usage_events(user_id, provider_id, provider_kind, model, input_tokens, output_tokens, ok, error) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
-    [userId, p.id, p.kind, model, input, output, ok, error?.slice(0, 500) ?? null]);
+/** Records one attempt with its estimated cost (USD); returns that cost. */
+export async function recordUsage(userId: string, p: ProviderRow, model: string, input: number, output: number, ok: boolean, error?: string): Promise<number> {
+  const cost = costUsd(p, model, input, output);
+  await q('INSERT INTO usage_events(user_id, provider_id, provider_kind, model, input_tokens, output_tokens, ok, error, cost_usd) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+    [userId, p.id, p.kind, model, input, output, ok, error?.slice(0, 500) ?? null, cost]);
+  return cost;
 }
 
 export async function saveRateLimit(p: ProviderRow, info: RateLimitInfo): Promise<void> {

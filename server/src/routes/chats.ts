@@ -4,7 +4,8 @@ import { one, q } from '../db/pool.js';
 import { HttpError, parse } from '../lib/http.js';
 import { audit } from '../lib/audit.js';
 import { getFile } from '../lib/storage.js';
-import { chatMessages, isRunning, runChat, stopChat, type BrainEvent } from '../brain/orchestrator.js';
+import { chatMessages, isRunning, stopChat, type BrainEvent } from '../brain/orchestrator.js';
+import { activeRun, failStaleReplies, follow, startRun } from '../brain/runs.js';
 
 export const chatsRouter = Router();
 const Uuid = z.string().uuid();
@@ -39,7 +40,18 @@ chatsRouter.post('/', async (req, res) => {
 
 chatsRouter.get('/:id', async (req, res) => {
   const chat = await ownChat(req.user!.id, req.params.id);
-  res.json({ chat, messages: await chatMessages(chat.id), running: isRunning(chat.id) });
+  const running = isRunning(chat.id);
+  if (!running) await failStaleReplies(chat.id);
+  res.json({ chat, messages: await chatMessages(chat.id), running, events: activeRun(chat.id, req.user!.id)?.events.length ?? 0 });
+});
+
+/** Re-attach to a reply that is still running (or just finished): replays events from ?from=N, then follows live. */
+chatsRouter.get('/:id/stream', async (req, res) => {
+  const chat = await ownChat(req.user!.id, req.params.id);
+  const run = activeRun(chat.id, req.user!.id);
+  if (!run) throw new HttpError(404, 'Nothing is running in this chat', 'not_running');
+  const from = Math.max(0, Number(req.query.from ?? 0) || 0);
+  await pipe(res, run, from);
 });
 
 chatsRouter.patch('/:id', async (req, res) => {
@@ -70,17 +82,16 @@ function sse(res: Response) {
   };
 }
 
+/** Starts the reply in the background and streams it. Closing the connection does NOT stop the reply (use /stop). */
 async function stream(req: any, res: Response, chatId: string, decision?: { callId: string; approve: boolean }) {
-  const ctrl = new AbortController();
-  res.on('close', () => { if (!res.writableFinished) ctrl.abort(); });
+  const run = startRun(req.user.id, chatId, decision);
+  await pipe(res, run, 0);
+}
+
+async function pipe(res: Response, run: ReturnType<typeof startRun>, from: number) {
   const s = sse(res);
-  try {
-    await runChat({ userId: req.user.id, chatId, emit: s.emit, signal: ctrl.signal, decision });
-  } catch (e: any) {
-    console.error(e);
-    s.emit({ type: 'error', error: 'Unexpected server error' });
-    s.emit({ type: 'done', status: 'error' });
-  } finally { s.end(); }
+  const closed = new Promise<void>((r) => res.on('close', () => r()));
+  try { await follow(run, from, (e) => s.emit(e), closed); } finally { s.end(); }
 }
 
 const SendBody = z.object({
@@ -141,6 +152,7 @@ chatsRouter.post('/:id/decision', async (req, res) => {
   const chat = await ownChat(req.user!.id, req.params.id);
   const body = parse(z.object({ callId: z.string().min(1).max(200), approve: z.boolean() }), req.body);
   const pending = await one(`SELECT id FROM messages WHERE chat_id=$1 AND role='assistant' AND status='awaiting_confirmation' AND meta->>'pendingCallId' = $2`, [chat.id, body.callId]);
+  if (isRunning(chat.id)) throw new HttpError(409, 'Still answering');
   if (!pending) throw new HttpError(409, 'Nothing is waiting for this approval');
   await stream(req, res, chat.id, body);
 });

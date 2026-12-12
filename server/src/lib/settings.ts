@@ -9,6 +9,8 @@ export interface UserSettings {
   /** preferFree (default on): try free/local providers and :free models before paid ones. */
   routing?: { fallback?: boolean; preferLocal?: boolean; preferFree?: boolean };
   memoryEnabled?: boolean;
+  /** Budget mode for pay-per-use keys: monthly cap in INR (default 159), USD→INR rate for estimates. */
+  budget?: { enabled?: boolean; monthlyInr?: number; usdInr?: number };
 }
 
 export async function getSettings(userId: string): Promise<{ data: UserSettings; secrets: Record<string, string> }> {
